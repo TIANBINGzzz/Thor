@@ -2,7 +2,11 @@
 
 所有命令从仓库根目录执行，另有说明除外。启动 YAML 和 MySQL 配置边界见[配置字段](../config/README.md)。
 
-跨会话查找 newtest（57，单租户测试）、cloud（59，单租户正式）、appai（多租户测试）、ai（多租户正式）的连接、凭据和云效信息，统一从本机 `D:\Projects\AgentResources\README.md` 进入，按任务读取对应资料并通过 `AgentResources/scripts/` 调用。自动化凭据由任务入口从共享目录的私有 `.env` 注入；不要直接读取整份凭据文件。此仓库原 `deploy/environments.local.md` 保留不删，新克隆需单独配置共享资料目录。
+## 测试环境与登录入口
+
+- **验证接口、业务结果或运行事件：** 从共享项目 `AgentResources/README.md` 找到目标环境与 `scripts/README.md` 的登记任务；需要 59 业务身份时使用 `ccsdk-token-59`。按对应接口测试，凭据只注入临时进程，不打印 Token 或整份私有文件。
+- **验证页面交互或截图：** 只查本机 `deploy/environments.local.md` 中目标环境的「业务网页／业务登录」小节。在任务自己的内置浏览器打开该网页，已有登录态直接用，否则按该节登录；不要拿 SSH 或配置中心账号登录业务网页。手册取图的视口和示例要求见[修改指南](../doc/user-manual.md)。只有用户点名本机浏览器或现有标签，才操作那个窗口。
+- 环境：newtest（57，单租户测试）、cloud（59，单租户正式）、appai（多租户测试）、ai（多租户正式）。新克隆需单独配置共享环境资料；连接信息和凭据不随源码分发。
 
 ## 本地开发
 
@@ -104,6 +108,14 @@ MySQL `settings/runtime` 的 `value.observability.enabled` 控制采集，重启
 同步记录 ready/starting/live/retiring、hits/misses/failures增量、memory_paused、pendingRuns、宿主机可用内存、容器内存/CPU/PID及OOM增量；按阶段输出预热、补池、领取、首字和总耗时的样本数、中位数、P95与最大值。六样本的P95通常等于最大值，不据此推断生产容量；无既定速度基线时只报告实测，不宣称提速。
 
 内存保护或业务启动等待期间补不满记资源受限；资源充足却超出观察窗口未补齐记失败。请求须无错误、无凭据/会话串用、无OOM或进程持续增长；与非测试会话交叠导致无法归因的指标记未核实。`deploy/loadtest.py --concurrency 6` 可复用基础负载和资源采样，但其默认多轮只续用同一组会话，不能单独证明新会话补池与再次命中；须补充上述阶段及观测证据。
+
+## 推送前的文档检查
+
+- 每次推送按[共享规则](../scripts/doc-review-rules.json)读取源仓库、触发路径和目标文档。始终验证提交中的[手册](../doc/user-manual.md)链接、1920×1080 JPG 及 [API 页](../doc/python-api.html#change-rules)链接和 JSON；命中路径表示需要复核，不等于界面或接口一定变化。
+- 命中时在触发提交或后续提交更新目标文档；若只是内部变化，在提交正文末尾另起一段写 `Docs-Manual: 具体原因` 或 `Docs-API: 具体原因`。两份都命中就分别说明。跨仓更新用 `Docs-Manual: updated <完整文档提交 SHA>`（API 同理），先把文档提交推到共享源码仓供 CI 检出。首次推送或无共同发布基线时，在候选提交末尾明确核对两份。
+- 完整源码安装 Python 依赖后，用 `git config --local core.hooksPath .githooks` 启用推送前检查；前端保留 Husky，Java 使用同名钩子目录。前端与 Java 另设 `git config --local ccsdk.docsRepo <完整源码目录>`；CI 可用 `CCSDK_DOCS_REPO` 注入此目录，不需要 59 登录资料。Git 提供每个 ref 的新旧提交，检查涵盖本次推送的全部差异。
+- 完整源码的 GitHub push/PR 执行同一检查及 API 契约测试；在前端/Java 的远端流水线检出完整文档仓和业务仓历史，从业务仓运行 `python "$CCSDK_DOCS_REPO/scripts/check_docs.py" check --project web --base "$BEFORE" --head "$AFTER"`（Java 改为 `java`）。基线是该 ref 推送前的 SHA，不要用 `HEAD^`。远端强制合并或部署前通过，须在对应平台设置必需检查。
+- Codeup 开发快照使用 `scripts/publish-codeup.py`：在过滤文档前核对完整源码、运行 API 契约测试，并把源码 SHA、两份结论和发布树写入快照的 `deploy/doc-review.json`。Flow 构建前核对回执与实际发布树；手册、API 正文及私有登录资料不会随镜像交付。版本推送与下方的 HTML 站点发布是两项操作。
 
 ## HTML 文档发布
 

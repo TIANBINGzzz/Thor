@@ -1,3 +1,4 @@
 /Dockerfile text eol=lf
+/.githooks/pre-push text eol=lf
 /deploy/*.sh text eol=lf
 /deploy/litellm/*.sh text eol=lf

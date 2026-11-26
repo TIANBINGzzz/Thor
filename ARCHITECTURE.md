@@ -77,11 +77,12 @@
 | 内容 | 权威入口 |
 | --- | --- |
 | 开发与持续要求 | [AGENTS.md](AGENTS.md)、[工程要求](doc/specs/engineering-requirements.md) |
+| 页面、交互或公开接口变更 | [用户手册](doc/user-manual.md)、[API 参考](doc/python-api.html#change-rules)；按[两份文档的触发规则](scripts/doc-review-rules.json)核对，[推送检查](deploy/README.md#推送前的文档检查)负责执行。 |
 | HTTP 字段及示例 | [API 参考](doc/python-api.html)；校验：`python/runtime/protocol.py`、`auth.py` |
 | 执行契约与业务映射 | [Runtime](doc/specs/ccsdk-runtime-interface.md) |
 | 配置与数据库 | [配置字段](config/README.md)、[数据契约](doc/specs/data-source-connections.md) |
 | 执行规则 | MySQL `runtime_capability.prompt/指令列`、`runtime_skill`；[装配入口](python/runtime/prompt_assembly.py) |
 | Agent 编码与能力资产归属 | [工程要求 REQ-002](doc/specs/engineering-requirements.md#req-002前端触发-capability执行资产保持内部化) |
-| 本机、测试和开发环境连接与部署交接 | `deploy/environments.local.md`（私有文件，不提交、不进镜像、不进日志） |
+| 真实环境测试、登录、截图与部署交接 | [测试环境与登录入口](deploy/README.md#测试环境与登录入口)；`deploy/environments.local.md` 为本机私有交接资料。 |
 | 取舍与核验 | [ADR](doc/ADR/README.md)、[业务来源](doc/verification/report-source-audit.md)、[验收记录](doc/verification/acceptance.md) |
 | 启动、构建和发布 | [部署说明](deploy/README.md)、`package.json`、`requirements.txt` |

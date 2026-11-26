@@ -1,10 +1,13 @@
 """Build a filtered Codeup snapshot; pass --push to publish it."""
 
 import argparse
+import json
 import os
 from pathlib import Path, PurePosixPath
 import subprocess
+import sys
 import tempfile
+from check_docs import RECEIPT, ReviewError, review, snapshot
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -20,6 +23,10 @@ def git(*args, env=None, input=None):
 
 def excluded(name):
     path = PurePosixPath(name)
+    if path.parts[0] in {".github", ".githooks"} or name.startswith("scripts/tests/"):
+        return True  # 完整源码的 CI、钩子和文档测试不随运行代码交付。
+    if name == RECEIPT:
+        return True  # 回执由发布器生成，不接受源码树中预置的版本。
     if path.parts[0].lower() in {"doc", "docs"}:
         return True
     if any(part.lower().endswith(".local") or ".local." in part.lower()
@@ -49,6 +56,21 @@ def main():
     source = git("rev-parse", "HEAD").decode().strip()
     git("fetch", "codeup", RELEASE_REF)
     parent = git("rev-parse", "FETCH_HEAD").decode().strip()
+    parent_files = git("ls-tree", "--name-only", parent, "--", RECEIPT)
+    previous = snapshot(ROOT, parent) if parent_files.strip() else None
+    base = previous["source"] if previous else None
+    if base and subprocess.run(["git", "cat-file", "-e", base + "^{commit}"], cwd=ROOT,
+                               stderr=subprocess.DEVNULL).returncode:
+        base = None  # 无上次完整源码历史时要求显式基线复核。
+    decisions = review(ROOT, base, source)
+    # 工作区已要求干净；在过滤 doc/ 之前验证同一提交的真实路由、字段、鉴权和 SSE 示例。
+    suite = ROOT / "python/tests/test_api_reference.py"
+    if not suite.is_file():
+        raise ReviewError("缺少完整源码中的 API 契约测试，不能发布")
+    subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "python/tests",
+                    "-t", "python", "-p", suite.name], cwd=ROOT, check=True)
+    if previous and previous["source"] == source:
+        decisions = previous["reviews"]  # 相同源码重发，保留原核对结论。
     paths = git("ls-tree", "-r", "--name-only", "-z", source).decode().split("\0")
     removed = [name for name in paths if name and excluded(name)]
     # A separate index leaves the source checkout and its staging area intact.
@@ -58,9 +80,14 @@ def main():
         if removed:
             git("update-index", "--force-remove", "-z", "--stdin", env=env,
                 input=("\0".join(removed) + "\0").encode())
+        release_tree = git("write-tree", env=env).decode().strip()
+        receipt = {"source": source, "tree": release_tree, "reviews": decisions}
+        payload = (json.dumps(receipt, ensure_ascii=False, sort_keys=True, indent=2) + "\n").encode()
+        blob = git("hash-object", "-w", "--stdin", input=payload).decode().strip()
+        git("update-index", "--add", "--cacheinfo", f"100644,{blob},{RECEIPT}", env=env)
         tree = git("write-tree", env=env).decode().strip()
     remaining = git("ls-tree", "-r", "--name-only", "-z", tree).decode().split("\0")
-    if any(excluded(name) for name in remaining if name):
+    if any(excluded(name) for name in remaining if name and name != RECEIPT):
         raise SystemExit("Filtered snapshot validation failed.")
     if (tree == git("rev-parse", f"{parent}^{{tree}}").decode().strip()
             and git("show", "-s", "--format=%B", parent).decode("utf-8").strip() == message):
@@ -68,6 +95,7 @@ def main():
     else:
         commit = git("commit-tree", tree, "-p", parent, "-F", "-",
                      input=message.encode("utf-8")).decode().strip()
+    snapshot(ROOT, commit)
     print(f"Source: {source}\nRelease: {commit}\nExcluded: {len(removed)} files")
     for name in removed:
         print(f"  {name}")
@@ -83,4 +111,7 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except ReviewError as error:
+        raise SystemExit(f"文档检查未通过：{error}") from error

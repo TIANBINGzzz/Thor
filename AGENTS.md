@@ -25,6 +25,7 @@
 
 ## 数据、凭据与验证
 
+- 真实环境测试、登录或截图，先查[测试环境与登录入口](deploy/README.md#测试环境与登录入口)：验业务结果优先用接口，验页面用内置浏览器；仅用户明确指定才操作本机浏览器。
 - 启动及宿主机参数只放完整 `config/application.yml`；能力、Skill、客户连接、数据源范围、秘密和运行预算只放 MySQL，不加载 env 或 .local 覆盖，三版本字段须一致，见[配置字段](config/README.md)。
 - 配置库引导凭据和加密根密钥只在私有启动 YAML，其余静态秘密加密存入 MySQL；本机真实 YAML 不提交、不进镜像，不写入代码、执行资产、Prompt、日志或报告，见[ADR-039](doc/ADR/039-mysql-runtime-configuration.md)。
 - 业务 Token、Run JWT 和模型密钥用途分离；业务 Token 仅按 [REQ-001](doc/specs/engineering-requirements.md#req-001业务-token-透传与按-mcp-注入) 注入选定 MCP，不修改全局环境或跨 Run 复用凭据。
@@ -42,6 +43,7 @@
 - ADR 放 `doc/ADR/NNN-kebab-case-title.md`，按 [模板](doc/ADR/template.md) 写背景、决策和后果，优先 20-30 行、最多 50 行；决策状态与实现状态分开，替代及删除规则见 [ADR 索引](doc/ADR/README.md)。
 - 模板指南、指标定义和来源核验记录是必要业务知识；执行规则留在 `.claude/`，`doc/verification/` 只保留必要证据、未决口径和验收边界，不自动注入模型。
 - 临时计划、原始日志和测试材料放忽略的 `scratch/`，不提交 Git。人工需求备忘已迁至项目外层 `../CCSDKScribe-diagrams/FUTURE-IDEAS.not-for-model.md`，仅在用户要求查看或维护时读取，不据此自行实施。
+- 每次远程推送按[维护规则](scripts/doc-review-rules.json)检查用户手册与 API HTML；命中后同步改动或说明无需修改的原因。截图按[手册修改指南](doc/user-manual.md)，执行与 CI 见[推送检查](deploy/README.md#推送前的文档检查)。
 
 ## 可部署路径
 

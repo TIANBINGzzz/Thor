@@ -1,0 +1,24 @@
+{
+  "manual": {
+    "path": "doc/user-manual.md",
+    "trailer": "Docs-Manual",
+    "when": "用户看得到的入口、交互、状态、能力、成果或使用限制改变时，更新对应章节；画面有变化就在部署后用演示数据重拍。",
+    "updates": ["doc/user-manual.md", "doc/images/user-manual/*.jpg"],
+    "sources": {
+      "runtime": ["python/server.py", "python/agent_worker.py", "python/runtime/event_display.py", "python/runtime/run_queue.py", "python/runtime/run_store.py", "python/runtime/artifact_delivery.py", "python/runtime/chart_delivery.py", "python/runtime/capabilities.py", "python/tools/*", "python/capability_packs/*", ".claude/tools/*", ".claude/prompts/*"],
+      "web": ["src/views/ai/*", "src/views/agentConfig/*", "src/views/writingTemplate/*", "src/shared/ai/*", "src/modules/ai-embed/*", "src/router/*", "src/api/*", "src/assets/*", "src/styles/*"],
+      "java": ["src/main/java/*/controller/*", "src/main/java/*/service/*", "src/main/java/*/model/dto/*", "src/main/java/*/model/vo/*", "src/main/java/*/runtime/claudeagentsdk/*"]
+    }
+  },
+  "api": {
+    "path": "doc/python-api.html",
+    "trailer": "Docs-API",
+    "when": "对 Java 或其他已授权调用方可见的 HTTP 方法/路径、鉴权、请求/响应字段、状态码、错误、SSE 事件或文件交付契约改变时，修改主参考页和可执行示例；同步受影响的开发速查页。",
+    "updates": ["doc/python-api.html"],
+    "sources": {
+      "runtime": ["python/server.py", "python/agent_worker.py", "python/runtime/protocol.py", "python/runtime/auth.py", "python/runtime/config_api.py", "python/runtime/config_fields.py", "python/runtime/config_store.py", "python/runtime/capabilities.py", "python/runtime/event_display.py", "python/runtime/run_store.py", "python/runtime/run_queue.py", "python/runtime/artifact_delivery.py", "python/runtime/file_download.py", "python/runtime/file_service.py", "python/runtime/observability.py", ".claude/tools/*/tool.json", "doc/specs/ccsdk-runtime-interface.md", "doc/python-api-developer.html", "python/tests/test_api_reference.py"],
+      "web": [],
+      "java": ["src/main/java/*/runtime/claudeagentsdk/*", "src/main/java/*/controller/internal/*", "src/main/java/*/model/*/runtime/*"]
+    }
+  }
+}

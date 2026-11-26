@@ -27,9 +27,10 @@ aside{position:sticky;top:82px;align-self:start;max-height:calc(100vh - 104px);o
 <p class="eyebrow">API reference · java control plane</p><h1>Python Runtime 接口</h1><p class="lead">本文档是 Python Runtime 提供给 Java 业务层的接口契约。Java 负责业务会话、用户权限和文件 ACL；Python 负责 Capability 执行、SDK 会话、Run 状态、事件和交付物。</p>
 <details class="mobile-toc"><summary>目录</summary><nav class="toc"></nav></details>
 
-<section id="change-rules"><h2>变更规则</h2><ol>
+<section id="change-rules"><h2>变更规则</h2><p>参考页更新：<time datetime="2026-11-26">2026-11-26</time>。每次远程推送同时核对本页和用户手册。</p><ol>
 <li>本文维护完整 HTTP 接口范围、字段、状态、错误码及示例；<a href="python-api-developer.html">开发参考</a>提供业务与观测接口速查，配置管理统一见本文。执行语义见 Runtime 契约，业务映射见 Java 职责。接口变化同步相关参考页和协议测试，职责变化才更新业务映射。</li>
-<li>请求与响应示例必须能按当前 Python Runtime 代码解析；页面只保留当前代码已经接入的接口。</li>
+<li>HTTP 方法或路径、鉴权、字段与默认值、状态码、错误、SSE 事件或文件交付语义变化时，同步修改受影响的表格、请求和响应示例及本页更新日期。只改内部实现且契约不变，在提交末尾用 <code>Docs-API: 具体原因</code> 留下核对结论，无需刷新日期。</li>
+<li>请求与响应示例须与实际路由、协议和事件一致。完整源码中运行 <code>python -m unittest discover -s python/tests -t python -p test_api_reference.py</code>；页面只收录已经接入的接口。</li>
 <li>Capability 目录只读；执行通过 Run 的 <code>capabilityRef</code> 选择，内部执行配置由 Python 维护。</li>
 <li>Java 和业务前端不在本仓库；接口测试不代表真实业务授权或生产隔离已验收。</li>
 </ol></section>

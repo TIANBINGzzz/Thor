@@ -47,6 +47,7 @@ stages:
                 fi
                 : "${BUILD_NUMBER:?Flow BUILD_NUMBER is missing}"
                 commit_sha=$(git rev-parse --verify HEAD)
+                python3 scripts/check_docs.py snapshot --head "$commit_sha"
                 export CCSDK_IMAGE="ccagentsdk:${commit_sha}-${BUILD_NUMBER}"
                 export CCSDK_OUTPUT_DIRECTORY="dist/release-${BUILD_NUMBER}"
                 export NODE_IMAGE="public.ecr.aws/docker/library/node:22-bookworm-slim"
