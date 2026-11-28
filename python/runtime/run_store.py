@@ -661,17 +661,22 @@ class RunStore:
             ).fetchone()
             return self._event_row(row)
 
-    def events_after(self, run_id: str, after_sequence: int = 0, *, limit: int = 500) -> list[dict[str, Any]]:
-        """按 Run 标识、起始游标和条数上限查询，返回游标之后按序排列的事件列表。"""
+    def events_after(self, run_id: str, after_sequence: int = 0, *, limit: int = 500,
+                     event_types: tuple[str, ...] = ()) -> list[dict[str, Any]]:
+        """按序读取本轮游标之后的事件，可按事件类型筛选后分页。"""
         run_id = _validate_run_id(run_id)
         if isinstance(after_sequence, bool) or not isinstance(after_sequence, int) or after_sequence < 0:
             raise ValueError("after_sequence must be a non-negative integer")
         if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 10_000:
             raise ValueError("limit must be between 1 and 10000")
+        type_filter = ''
+        if event_types:
+            placeholders = ','.join('?' for _ in event_types)
+            type_filter = f" AND json_extract(event_json, '$.type') IN ({placeholders})"
         with self._lock:
             rows = self._connection.execute(
-                "SELECT * FROM run_events WHERE run_id = ? AND sequence > ? ORDER BY sequence LIMIT ?",
-                (run_id, after_sequence, limit),
+                "SELECT * FROM run_events WHERE run_id = ? AND sequence > ?" + type_filter +
+                " ORDER BY sequence LIMIT ?", (run_id, after_sequence, *event_types, limit),
             ).fetchall()
             return [self._event_row(row) for row in rows]
 

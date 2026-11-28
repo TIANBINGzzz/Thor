@@ -528,8 +528,8 @@ event: message.delta
 data: {"protocolVersion":"agent-events/v1","runId":"run_01","sequence":4,"eventId":"evt_04","occurredAt":1725400001500,"type":"message.delta","payload":{"textDelta":"回复片段","displayName":""}}
 
 </pre></div></details>
-<div class="note"><strong>知识库出处事件。</strong>Python Runtime 通过 <code>knowledge.sources</code> 发送归一化的公开出处。事件保留引用原文，省略 WeKnora 文档 ID、分块 ID、<code>source_id</code>、<code>source_hash</code> 和凭据。原 Run 的租户和用户授权同样适用于出处事件。每个事件最多 20 个 ref，每个 ref 最多 5 个位置，每段 quote 和 excerpt 最多 300 个 Unicode 码点。事件在对应 <code>run.completed</code> 前持久化并按 sequence 发送。</div>
-<div class="code-wrap"><div class="code-label">事件 JSON · knowledge.sources（方案）</div><button class="copy" type="button">复制</button><pre>{
+<div class="note"><strong>知识库与网页出处。</strong>Python 使用 <code>knowledge.sources</code> 和 <code>web.sources</code> 推送本轮候选，按 sequence 重放，每批最多 20 项。知识库快照含文档标题、摘录和最多 5 个原文位置，每段 quote 和 excerpt 最多 300 个 Unicode 码点。网页快照含标题、公开链接和可选页面时间线索。两类事件均沿用原 Run 的租户与用户授权。</div>
+<div class="code-wrap"><div class="code-label">事件 JSON · knowledge.sources</div><button class="copy" type="button">复制</button><pre>{
   "protocolVersion": "agent-events/v1",
   "runId": "run_01",
   "sequence": 7,
@@ -541,6 +541,7 @@ data: {"protocolVersion":"agent-events/v1","runId":"run_01","sequence":4,"eventI
     "items": [
       {
         "ref": "k1",
+        "kind": "knowledge",
         "libraryName": "校本制度",
         "documentTitle": "学生管理办法.pdf",
         "excerpt": "学生应当遵守学校管理规定……",
@@ -560,7 +561,11 @@ data: {"protocolVersion":"agent-events/v1","runId":"run_01","sequence":4,"eventI
     ]
   }
 }</pre></div>
-<p><code>knowledge.sources</code> 推送本次新登记的 ref。消费端按 Run/ref 合并快照，以较新的 sequence 为准。Java 接入时应按 Run 缓存出处，收到 <code>run.completed</code> 后，只将最终普通 Markdown 正文实际引用的 <code>[^kN]</code> 对应快照与助手消息一起写入 <code>retrieverResources</code>。代码块、行内代码中的同形文本不作为引用，正文标记找不到快照时不渲染。失败或取消的部分正文不持久化为成功回答出处。<code>knowledge_read</code> 在本轮 Worker 内存中解析 ref。Runtime 的 SSE 事件在 Run 终态后保留 24 小时，消息中的引用快照随消息长期保留。前端须将出处文字和标题安全转义后按文本显示。</p>
+<p>Java 只需从 <code>run.completed.payload.retrieverResources</code> 读取下方这种 JSON 对象，与助手消息一起保存。Python 已按普通 Markdown 正文中首次出现的 <code>[^kN]</code>、<code>[^wN]</code> 选取并排列快照。没有引用时 <code>items</code> 为空数组，失败或取消时省略该对象。断线补收同一终态可得到同一对象。候选和终态事件在 Run 终态后保留 24 小时，历史出处跟随消息保存。前端按 <code>kind</code> 选择展示方式，并按文本渲染标题和摘录。</p>
+<div class="code-wrap"><div class="code-label">成功终态 · payload.retrieverResources（正文只引用一个网页）</div><button class="copy" type="button">复制</button><pre>{
+  "version": 1,
+  "items": [{"ref": "w1", "kind": "web", "title": "RFC 6585", "url": "https://www.rfc-editor.org/rfc/rfc6585"}]
+}</pre></div>
 <p><code>type</code> 告诉接入方“发生了什么”；<code>payload</code> 是这件事的具体数据；<code>runId</code> 表示属于哪一次请求。下表的前端处理是接入建议，需由 Java 转发和前端实现。</p>
 <h3>显示名称由 Python 提供</h3>
 <p>所有事件的 payload 都带字符串 <code>displayName</code>。前端直接使用这个名称，无需自己维护工具名称或状态名称字典。<strong>displayName 为 "" 时，只是不显示这条事件的状态提示，不能丢弃整个事件。</strong>正文仍需追加、文件记录仍需更新、Run 结束仍需停止加载；已有聊天组件处理正文时，不要再追加一次。</p>
@@ -609,7 +614,7 @@ data: {"protocolVersion":"agent-events/v1","runId":"run_01","sequence":4,"eventI
 <tr><td><code>run.started</code><br>Python 开始处理本次请求</td><td><code>status: "running"</code>：本次请求正在处理中，此时可能还在准备附件。</td><td>displayName 为空；开始处理不代表模型已经启动。初始“正在思考”由 model_starting 阶段发送，思考增量不生成公共状态事件。</td></tr>
 <tr><td><code>phase</code><br>当前处理步骤有变化</td><td><code>name</code> 是步骤名称，取值见下表。不包含模型思考内容。</td><td>displayName 非空时更新步骤提示；不要把步骤名加进回答正文。</td></tr>
 <tr><td><code>message.delta</code><br>收到一小段新回答</td><td><code>textDelta</code> 是这次新生成的文字，不是完整回答。例如本次是“你好”，下次可能是“，有什么可以帮你？”。</td><td>把这段文字加在已有回答的末尾，效果像逐字显示。按 sequence 的顺序处理，同一条事件只加一次，详见下面示例。</td></tr>
-<tr><td><code>knowledge.sources</code><br>本轮检索登记了新的知识出处</td><td><code>items</code> 是 Runtime 归一化后的出处摘要列表，每项以本 Run 的 <code>ref</code> 标识，字段见上方示例。</td><td>Java 按 Run/ref 缓存并按 sequence 去重，终态成功后仅将正文实际引用的 ref 随消息保存。前端从消息快照渲染已匹配的引用标记。</td></tr>
+<tr><td><code>knowledge.sources</code> / <code>web.sources</code><br>本轮检索登记了新出处</td><td><code>payload.items</code> 每项都有本 Run 的 <code>ref</code> 和 <code>kind</code>。知识库结构见上例。网页还带 <code>title</code>、<code>url</code> 和可选 <code>pageAge</code>。</td><td>用于流式显示候选。只保存最终回答时，可跳过这两类事件。</td></tr>
 <tr><td><code>tool.started</code><br>开始调用一个工具</td><td><code>toolCallId</code> 是调用 ID（上游提供时返回）；<code>toolKey</code> 是公开分类；<code>displayName</code> 是显示名称；<code>status: "started"</code> 表示开始。</td><td>displayName 非空时显示该工具正在处理；空字符串时不新增工具提示。工具状态与正文分开显示。</td></tr>
 <tr><td><code>tool.progress</code><br>工具报告自己仍在执行</td><td>调用 ID、分类和名称同上；<code>status: "running"</code> 表示未结束。不包含完成百分比，Python 会按调用 ID 补齐已知名称。</td><td>更新该工具的处理中状态。并非每次调用都会收到此事件，没有收到不等于卡住。</td></tr>
 <tr><td><code>tool.finished</code><br>这一次工具调用结束</td><td><code>status: "finished"</code> 表示结束；<code>isError: true</code> 表示这次工具调用报错，false 表示未报告错误；调用 ID、分类和名称同上。</td><td>结束该工具的加载状态，非空名称才展示提示。一次工具失败不代表整次请求失败，模型可能继续处理。</td></tr>
@@ -618,7 +623,7 @@ data: {"protocolVersion":"agent-events/v1","runId":"run_01","sequence":4,"eventI
 <tr><td><code>artifact.ready</code><br>文件服务确认已保存</td><td><code>status: "ready"</code>；新增 <code>fileId</code>，它是文件服务分配的 ID，不是下载网址。</td><td>Java 将 fileId 关联到本条消息并提供有权限检查的下载入口后，卡片才启用“下载”。</td></tr>
 <tr><td><code>artifact.failed</code><br>文件最终上传失败</td><td><code>status: "failed"</code>；<code>error</code> 是原因代码。已完成内部重试，或遇到不能重试的问题。</td><td>Java 接收最终失败记录，不需要再请求 Python 重传。其他文件和 Run 分别报告自己的结果。</td></tr>
 <tr><td><code>artifact.unknown</code><br>无法确认文件是否上传成功</td><td><code>status: "unknown"</code>；<code>error</code> 是原因代码。例如请求超时，但文件服务可能已经收到了文件。</td><td>显示“上传结果待确认”。不启用远端下载，也不要自动重传，以免重复保存文件。</td></tr>
-<tr><td><code>run.completed</code><br>本次模型执行成功结束</td><td>displayName 默认“已完成”；可能有 <code>inputTokens</code>（输入用量）、<code>outputTokens</code>（输出用量）、<code>turns</code>（模型执行轮数）。</td><td>停止回答加载状态。已提交文件的上传也已收尾，但可能失败，文件卡片仍以各自状态为准。</td></tr>
+<tr><td><code>run.completed</code><br>本次模型执行成功结束</td><td>包含 <code>displayName</code> 和 <code>retrieverResources</code>，可能包含 <code>inputTokens</code>、<code>outputTokens</code> 和 <code>turns</code>。</td><td>正常完成和断线补收均将出处对象与助手消息一起保存。文件卡片沿用各自状态。</td></tr>
 <tr><td><code>run.failed</code><br>本次执行失败并结束</td><td><code>code</code> 是稳定失败原因代码；<code>message</code> 是 Runtime 按原因生成的安全中文提示，也可能带用量统计。</td><td>停止回答加载状态，直接展示 message，不拼接内部 code。可以保留已收到的文字和文件，不能当作一次完整成功的回答。</td></tr>
 <tr><td><code>run.cancelled</code><br>本次执行已取消并结束</td><td><code>displayName</code> 默认“已停止”，没有其他业务字段。</td><td>停止加载，非空时显示名称，保留之前收到的文字和文件。该事件不表示删除文件。</td></tr>
 </tbody></table>
@@ -924,7 +929,7 @@ Accept: application/octet-stream</pre></div>
 <p>接口接收、SDK 成功、文件 ready 和业务质量分别验收。真实 Java Token 生命周期、文件 ACL、生产隔离，以及复杂报告事实、目录和逐页版式仍须独立验证；历史测试次数不作为当前部署状态。</p>
 </section>
 <section id="observation"><h2>独立观测采集</h2><p>由 MySQL <code>settings/runtime 的 value.observability.enabled</code>（重启生效）启用；启动 YAML diagnostics.disable-observability=true 可紧急停采。GET /internal/observability/v1/* 使用 MySQL <code>settings/security 的 secrets.observationJwtSecret</code> 独立密钥验证短时 HS256 Bearer JWT；签发方为 ccsdk-hawkeye、受众为 ccsdk-runtime-observability、唯一权限为 observation.read、主体为 hawkeye-collector，生命周期最多 300 秒。它与 Java 的 Run JWT 密钥分离，不能访问业务 Run 接口。未配置密钥返回 503，无效 Token 返回 401，关闭观测返回 404，携带浏览器 Origin 返回 403。Runtime 有界暂存待采事件，长期观测库由平台维护；读取不消费记录，各采集方独立维护游标，epoch 变化或游标过期返回缺口信息。</p><ul><li>GET /internal/observability/v1/info：instanceId、epoch、版本和覆盖边界。instanceId 自动生成并随观测库持久化，数据源登记时读取；重建观测库后须重新登记。</li><li>GET /internal/observability/v1/records：cursor、limit（1–500），返回 records、nextCursor、oldestCursor、latestCursor、gap、hasMore；空闲期也执行保留策略，记录全部过期时仍返回持久水位及 gap。</li><li>GET /internal/observability/v1/snapshot：Actor、预热池及进程内存快照。</li><li>GET /internal/observability/v1/metrics：Prometheus 数值指标，响应头 X-CCSDK-Instance-ID 必须与登记实例一致。</li></ul><p>本接口只采 Python Runtime、Actor、Worker 及其可观察的工具与成果阶段，不上报浏览器收字/渲染或 Java 链路。面向用户的首字仍是浏览器收到的首条非空正文；本接口的 runtime.first_text 表示 Python 首次收到非空 SDK 正文，二者不能混称。HTTP 202、SDK 首消息、thinking 和 sse_yield 也都不代表浏览器首字。跨进程只用墙钟定位；本地单调时钟计算耗时。预热独立 Trace，领取以 Link 关联。开启观测后收集所有会话及能力的脱敏详细事件，不使用 Capability 白名单，不补录历史。私有证据只进入本出口，包括 SDK 初始化、工具、真实 messageId 对应的 assistant_turn、结果和脱敏 diagnostic 异常；公共正文分片不复制为观测记录，未收到结果的工具以 tool.incomplete 标记。</p></section>
-<section id="configuration"><h2>配置管理</h2><p>管理端使用独立 HS256 Bearer JWT：密钥来自 <code>settings/security</code> 的 <code>secrets.configurationJwtSecret</code>，且必须与执行、观测密钥不同；受众 ccsdk-config，权限 configuration.manage，签发方与 <code>value.runtimeJwtIssuer</code> 一致，必须包含 sub、iat、exp，最长 300 秒。Run JWT 不能修改配置；浏览器 Origin 请求被拒绝。</p><ul><li>GET /internal/config/v1/options：模型、Tool、Skill、MCP、数据源下拉选项；模型及其连接均须启用，Skill、MCP、数据源只列启用记录；能力包内部 Service 不进入 Tool 或 MCP 选项。</li><li>GET /internal/config/v1/{resource}：列出记录；有 enabled 字段的资源支持 enabled 过滤，connection_ref 仅对 models 生效。models 按 sort_order、ref 排序，其余按 ref 排序。</li><li>GET /internal/config/v1/{resource}/{ref}：读取完整记录和关联。</li><li>PUT /internal/config/v1/{resource}/{ref}：完整新增或替换记录；须提供全部可编辑字段，capabilities 还须提供全部关联数组。校验通过后保存，无发布步骤；生效边界见配置参考。</li><li>PATCH /internal/config/v1/{resource}/{ref}：局部更新已有记录，不存在返回 404；省略字段保持原值。<code>config</code>、设置的 <code>value</code> 合并对象、替换数组，内部 null 删除可选键；提交关联数组时替换该组。</li><li>DELETE /internal/config/v1/{resource}/{ref}：删除未被引用的记录；基础 settings 和 conversation 不可删除。</li></ul><p>resource 支持 capabilities、skills、models、model_connections、database_connections、mcp_servers、settings。PUT/PATCH 正文上限为 2 MiB，超出返回 413；字段错误返回 detail.resource/ref/field/code，整笔回滚。配置字段与生效边界见 <a href="../config/README.md">配置参考</a>和<a href="specs/runtime-config-center.md">配置管理契约</a>；密钥、密码和静态 Header 不通过读取接口返回；configured_secrets 表示是否已配置，PUT/PATCH 传 null 保留秘密。能力用 model_ref 选择模型目录；模型下拉仅用于管理端，普通 Run 不接受模型覆盖。</p></section>
+<section id="configuration"><h2>配置管理</h2><p>管理端使用独立 HS256 Bearer JWT：密钥来自 <code>settings/security</code> 的 <code>secrets.configurationJwtSecret</code>，且必须与执行、观测密钥不同；受众 ccsdk-config，权限 configuration.manage，签发方与 <code>value.runtimeJwtIssuer</code> 一致，必须包含 sub、iat、exp，最长 300 秒。Run JWT 不能修改配置；浏览器 Origin 请求被拒绝。</p><ul><li>GET /internal/config/v1/options：模型、Tool、Skill、MCP、数据源下拉选项；模型及其连接均须启用，Skill、MCP、数据源只列启用记录；能力包内部 Service 不进入 Tool 或 MCP 选项。</li><li>GET /internal/config/v1/{resource}：列出记录；有 enabled 字段的资源支持 enabled 过滤，connection_ref 对 models 和 knowledge_libraries 生效。models 按 sort_order、ref 排序，其余按 ref 排序。</li><li>GET /internal/config/v1/{resource}/{ref}：读取完整记录和关联。</li><li>PUT /internal/config/v1/{resource}/{ref}：完整新增或替换记录；须提供全部可编辑字段，capabilities 还须提供全部关联数组。校验通过后保存，无发布步骤；生效边界见配置参考。</li><li>PATCH /internal/config/v1/{resource}/{ref}：局部更新已有记录，不存在返回 404；省略字段保持原值。<code>config</code>、设置的 <code>value</code> 合并对象、替换数组，内部 null 删除可选键；提交关联数组时替换该组。</li><li>DELETE /internal/config/v1/{resource}/{ref}：删除未被引用的记录；基础 settings 和 conversation 不可删除。</li></ul><p>resource 支持 capabilities、skills、models、model_connections、database_connections、mcp_servers、knowledge_purposes、knowledge_connections、knowledge_libraries、settings。PUT/PATCH 正文上限为 2 MiB，超出返回 413；字段错误返回 detail.resource/ref/field/code，整笔回滚。配置字段与生效边界见 <a href="../config/README.md">配置参考</a>和<a href="specs/runtime-config-center.md">配置管理契约</a>；密钥、密码和静态 Header 不通过读取接口返回；configured_secrets 表示是否已配置，PUT/PATCH 传 null 保留秘密。能力用 model_ref 选择模型目录；模型下拉仅用于管理端，普通 Run 不接受模型覆盖。</p></section>
 <footer>本文维护 Python Runtime 接口字段及示例；变更同步协议测试。执行契约和业务职责按各自边界维护，测试与部署结果不混入接口定义。</footer>
 </main><aside><p class="toc-title">目录</p><nav class="toc"></nav></aside></div>
 <script>

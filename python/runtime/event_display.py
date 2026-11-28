@@ -27,6 +27,8 @@ TOOL_DISPLAY_NAMES = {
     'task.skill': '',
     'capability.operation': '执行能力操作',
     'web.search': '正在联网搜索',
+    'knowledge.search': '正在检索知识库',
+    'knowledge.read': '正在读取知识库原文',
     'other': '',
 }
 PHASE_DISPLAY_NAMES = {

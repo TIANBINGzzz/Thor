@@ -22,7 +22,7 @@
 | `name` | String(160) | 显示名，如“某校知识库”“公共政策库” |
 | `provider` | String(48) | 适配器标识，目前只有 `weknora`；决定由哪个适配器校验 `credentials` 和 `config` |
 | `base_url` | String(1024) | 供应商服务地址 |
-| `tenant_id` | String(96) | 可使用该连接的学校：业务 Token 中的具体 `tenantId`，或 `*` 表示全部学校共享（公共政策）。不支持 `self`：SaaS 多校共用 Runtime 时，`self` 会让每所学校都匹配该连接 |
+| `tenant_id` | String(96) | Java 根据当前学校身份签入 Run JWT 的 `tenant`，或 `*` 表示全部学校共享。学校私有连接填写具体学校标识 |
 | `credentials` | Text | 加密的 JSON 对象。WeKnora 为 `{"api_key": "..."}`；用 JSON 而不是固定 `api_key` 列，是因为其他供应商可能需要 app_id 加 secret |
 | `config` | JSON | 非秘密的供应商参数。WeKnora 为 `{"workspace_id": 123}`，适配器将其作为 `X-Tenant-ID` 发出 |
 | `timeout_seconds` | Integer | 单次请求超时 |
@@ -73,17 +73,17 @@
 
 ## 每 Run 解析
 
-1. 从 Java 透传的业务 Token 解析 `tenantId`，与数据库 `self` 用同一逻辑（`python/data_access/context.py`）；缺失或非法时拒绝。
+1. 使用 Python 已验签的 Run JWT `tenant` 选择学校。Java 从已认证学校上下文签入该值。WeKnora 只接收登记的机器 Key 和空间号。
 2. 读取能力关联的用途。
 3. 选出可用库：库启用、连接启用、连接的 `tenant_id` 是本校或 `*`，且库的用途在第 2 步结果中。
 4. 有 `required=true` 的用途没有可用库时，Run 在调用模型前失败。
 5. 连接决定服务地址、空间和凭据；WeKnora 首期对每个已选库调用一次 `POST /api/v1/knowledge-bases/{kb_id}/hybrid-search`。该接口每条检索结果对应一个分块；父分块和邻近分块若被返回，也是独立结果。WeKnora 的多库参数有相同 embedding model 前提，首期不依赖该前提批量检索。每库最多返回 `max_results` 条，结果按库分组给模型，不跨库或跨连接按分数统一排序。
 
-解析结果在 Run 内固定，与[配置中心](runtime-config-center.md)的逐 Run 读取规则一致。现有 `runs.user_id` 记录 JWT `sub`。Java 在自己的消息/Run 业务记录上保存已认证的 `userCode` 供审计使用，`userCode` 不参与授权或检索，也不传给 Runtime、模型或 WeKnora。WeKnora 使用空间的机器 Key，首期校内用户共享本校知识库。
+解析结果在 Run 内固定，与[配置中心](runtime-config-center.md)的逐 Run 读取规则一致。`runs.user_id` 记录已验签 Run JWT 的 `sub`，由 Java 关联到已认证的用户，`sub` 可以是 `userCode`。校内用户共享本校知识库，供给 WeKnora 的请求不含 `userCode`。
 
 ## 模型可见工具
 
-- `knowledge_search(query, purpose?, limit?)`：`purpose` 只能取本 Run 已解析的用途，省略时检索全部已解析库。
+- `knowledge_search(query, purpose?, limit?)` 默认检索本轮全部已授权库。有多种可用用途时，工具列出可选 `purpose`。只有一种时只传检索词和可选条数。WeKnora 追加父块或相邻块时，Runtime 按供应商顺序去重后仍只返回每库限定条数。
 - `knowledge_read(ref)`：读取一条检索结果对应的单个分块全文。
 
 返回字段与供应商无关：`ref`、库名、文档标题、位置、片段、分数。`ref` 是本 Run 内短编号（`k1`、`k2`…），代表模型看到的一条检索结果，首期对应一个 WeKnora 分块；`knowledge_read(ref)` 返回该分块全文。同一分块本 Run 重复命中时复用编号，去重键为 `(connection_ref, external_library_id, chunk_id)`，避免不同 WeKnora 实例或知识库的 ID 撞号。模型看不到这些 ID、连接和 Key。一个分块可有多个 `source_locators`，表示该分块跨越多个段落、页面或其他原文位置，不表示结果合并了多个分块。若 Runtime 将来主动合并相邻分块，`ref` 表示合并后的结果，位置集合取各分块位置的并集。
@@ -94,9 +94,9 @@
 
 1. **模型标注**：对话正文在依据句后写 `[^k1]`，可连写多个。撰写的文稿按所选指南的引用格式写文档名和位置，不使用该标记。前端只把已登记且位于普通 Markdown 正文中的标记解析为引用；代码块、行内代码中的同形文本不是引用。
 2. **Run 内读取**。Worker 在内存中维护本轮 `ref` 与分块去重键的对应关系。`knowledge_read(ref)` 用本轮的连接和分块 ID 向 WeKnora 取全文。下一 Run 独立编号，Worker 只把公开快照发送给 Runtime 服务端。
-3. **对外快照结构**：每个 `ref` 含 `libraryName`、`documentTitle`、`excerpt`、`excerptTruncated`、`sources[]` 和 `moreLocations`。`documentTitle` 优先取 `knowledge_title`，为空时回退 `knowledge_filename`。`sources[]` 每项对应一个位置，含 `type`、`label`、`partial`、`quote`、`quoteTruncated`，以及按类型可用的 `page`、`bbox`、`block`、`slide`、`sheet`、`rowStart`、`rowEnd`、`start`、`end`、`startMs`、`endMs`、`section`。`bbox` 保留 WeKnora 归一化坐标；结构化位置随快照保存，供后续预览使用。每个 `quote` 最多 300 个 Unicode 码点，超出截断并置 `quoteTruncated=true`；每个 `ref` 最多发送 5 个位置，其余数量记入 `moreLocations`。`excerpt` 是无定位时展示的分块正文摘录，同样最多 300 个 Unicode 码点并带截断标记。无定位时 `sources=[]`。`partial=true` 的位置不显示 `label`，只显示文档名和引用原文，不把不完整映射描述成确定位置。首期不做内容脱敏：`excerpt`、`quote` 和 `knowledge_read` 返回 WeKnora 原文，仅做长度截断及字段归一化；公共事件不暴露供应商内部 ID 或凭据。
+3. **对外快照结构**：每个 `ref` 含 `kind:"knowledge"`、`libraryName`、`documentTitle`、`excerpt`、`excerptTruncated`、`sources[]` 和 `moreLocations`。`documentTitle` 优先取 `knowledge_title`，为空时回退 `knowledge_filename`。`sources[]` 每项对应一个位置，含 `type`、`label`、`partial`、`quote`、`quoteTruncated`，以及按类型可用的 `page`、`bbox`、`block`、`slide`、`sheet`、`rowStart`、`rowEnd`、`start`、`end`、`startMs`、`endMs`、`section`。`bbox` 保留 WeKnora 归一化坐标；结构化位置随快照保存，供后续预览使用。每个 `quote` 最多 300 个 Unicode 码点，超出截断并置 `quoteTruncated=true`；每个 `ref` 最多发送 5 个位置，其余数量记入 `moreLocations`。`excerpt` 是无定位时展示的分块正文摘录，同样最多 300 个 Unicode 码点并带截断标记。供应商省略定位时返回 `sources=[]`，省略位置引文时 `quote` 为空。`partial=true` 的位置不显示 `label`，只显示文档名和引用原文，不把不完整映射描述成确定位置。首期不做内容脱敏：`excerpt`、`quote` 和 `knowledge_read` 保留来源文字。WeKnora 内部 Markdown 截图以图注文本交付，先提取图注再按字段截断；公共事件不暴露供应商内部 ID 或凭据。
 4. **PDF 位置**：WeKnora v0.9.1 的内置解析器也提供页码；文本页通常有区域框，扫描页只有页码，区域框随解析结果而异。文本页区域框默认由 `DOCREADER_PDF_SOURCE_BOXES` 开启。Word locator 的 `block` 是正文段落和表格的序号；PPT 使用幻灯片序号及标题；Excel/CSV 使用工作表和行范围；md/txt 使用字符偏移。统一保留结构化字段原值，不自行改写偏移边界。
-5. **事件与消息保存**：Runtime 通过 `knowledge.sources` SSE 事件推送归一化快照，不含供应商文档 ID、分块 ID、`source_id`、`source_hash` 或 Key。事件及重放规则见 [Runtime 接口 SSE 模块](ccsdk-runtime-interface.md#5-sse-事件模块)。事件仍受原 Run 的租户、用户授权保护，不得跨 Run 转发或缓存。Java 按 Run 缓存事件，并在 `run.completed` 后用最终正文过滤实际引用的 `ref`，将这些公开快照和回答一并写入现有消息 `retrieverResources` 字段；不新增引用关系表。消息是长期引用快照的唯一权威副本，历史展示不回查 WeKnora。
+5. **事件与消息保存**。`knowledge.sources` 推送归一化候选。Python 在成功终态将实际引用的知识库和网页快照汇总为 `retrieverResources`。Java 随消息保存整个 JSON 对象，历史展示从消息读取。候选与终态均沿用原 Run 的租户及用户授权。字段与重放规则见 [Runtime SSE 契约](ccsdk-runtime-interface.md#5-sse-事件模块)。
 6. **前端展示**：将已匹配的 `[^kN]` 渲染为可展开出处，显示“文档名 · 位置”和引用原文；无位置时显示文档名和摘录。正文标记找不到对应快照时不渲染为引用。文档后来修改或删除，不改变历史消息快照。`quote`、`excerpt` 和标题均为不可信文档内容，必须按文本安全转义，不作为 HTML 渲染。
 
 Runtime 的 SQLite 只通过 `run_events` 保留公开出处供断线重放，期限见 [Runtime 接口契约](ccsdk-runtime-interface.md#5-sse-事件模块)。历史消息展示使用随消息保存的快照。未来若支持从历史消息点开原文，需通过可长期使用的文档标识按学校授权访问。
@@ -111,7 +111,7 @@ Runtime 的 SQLite 只通过 `run_events` 保留公开出处供断线重放，�
 | `search(connection, libraries, query, limit)` | 对选中的每个 WeKnora 库调用 `POST /api/v1/knowledge-bases/{kb_id}/hybrid-search`，将单条结果映射为一个分块及其多个 `source_locators`；归一化位置并按 `(connection_ref, external_library_id, chunk_id)` 去重 |
 | `read(connection, chunk_id)` | WeKnora 对应 `GET /api/v1/chunks/by-id/:id`；`GET /api/v1/chunks/:knowledge_id` 会列出整份文档的分块，不用于单块读取 |
 
-两个 WeKnora 接口都只需要 `retrieve` 权限。换供应商时，同样是 Key 加库 ID 模式的只需新增适配器并改取值，不改表；需要额外检索参数的放进连接或库的 `config`；需要逐用户 OAuth 凭据的必须按 REQ-001 逐 Run 注入，需另行设计。
+两个 WeKnora 接口都使用 `X-API-Key` 发送 `retrieve` 机器 Key，`X-Tenant-ID` 指向该 Key 所属的 WeKnora 空间。`knowledge_base_ids` 可将 Key 限定到实际登记的库。其他供应商的额外检索参数放进连接或库的 `config`，逐用户 OAuth 凭据须按 REQ-001 逐 Run 注入。
 
 ## 规模参考（200 所学校）
 

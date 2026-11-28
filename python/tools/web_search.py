@@ -2,17 +2,34 @@
 
 import asyncio
 import json
-from runtime.deployment_config import deployment_section
 from urllib.parse import urlsplit
 
 import httpx
 
 from runtime.claude_sdk import create_sdk_mcp_server, sdk_tool
+from runtime.deployment_config import deployment_section
 from runtime.runtime_settings import RUNTIME_SETTINGS
 from tools.declarations import operation
 
 
 MAX_SEARCH_QUERIES = 10
+MAX_SOURCE_REFS_PER_EVENT = 20
+
+
+def _is_source_url(url):
+    if (not isinstance(url, str) or '\\' in url
+            or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url)):
+        return False
+    try:
+        parsed = urlsplit(url)
+        # urlsplit 只拆分地址，首次读取 port 才会校验端口的格式和范围。
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username is not None:
+        return False
+    # 百炼空结果可能携带 API 首页占位链接。
+    return not (parsed.hostname == 'dashscope.aliyuncs.com' and parsed.path in {'', '/'})
 
 
 async def search_web(query, *, base_url, api_key, model, thinking=False):
@@ -63,19 +80,10 @@ async def search_web(query, *, base_url, api_key, model, thinking=False):
             if not isinstance(item, dict) or item.get('type') != 'web_search_result':
                 continue
             url = item.get('url')
-            if not isinstance(url, str) or url in seen:
-                continue
-            try:
-                parsed = urlsplit(url)
-            except ValueError:
-                continue
-            if parsed.scheme not in {'http', 'https'} or not parsed.hostname or parsed.username or parsed.password:
-                continue
-            # 百炼空结果可能携带 API 首页占位链接，关联了工具调用也不代表有网页证据。
-            if parsed.hostname == 'dashscope.aliyuncs.com' and parsed.path in {'', '/'}:
+            if not _is_source_url(url) or url in seen:
                 continue
             seen.add(url)
-            source = {'title': str(item.get('title') or ''), 'url': url}
+            source = {'title': item['title'].strip() if isinstance(item.get('title'), str) else '', 'url': url}
             if isinstance(item.get('page_age'), str) and item['page_age'].strip():
                 source['page_age'] = item['page_age']
             sources.append(source)
@@ -87,12 +95,39 @@ async def search_web(query, *, base_url, api_key, model, thinking=False):
     return {'summary': summary, 'sources': sources, 'searchRequests': len(calls)}
 
 
-def create_web_server(*, base_url, api_key, model, run_state=None):
+def _attach_source_refs(results, by_url, source_sink):
+    """在同一事件循环中同步分配编号并发布，新出处先于任何使用该编号的工具结果。"""
+    pending = {}
+    for result in results:
+        if 'sources' not in result:
+            continue
+        annotated = []
+        for item in result['sources']:
+            url = item['url']
+            snapshot = by_url.get(url) or pending.get(url)
+            if snapshot is None:
+                snapshot = {'ref': f'w{len(by_url) + len(pending) + 1}', 'kind': 'web',
+                            'title': item.get('title') or '', 'url': url}
+                if item.get('page_age'):
+                    snapshot['pageAge'] = item['page_age']
+                pending[url] = snapshot
+            annotated.append({**snapshot, 'citation': f"[^{snapshot['ref']}]"})
+        result['sources'] = annotated
+    new_items = list(pending.values())
+    for start in range(0, len(new_items), MAX_SOURCE_REFS_PER_EVENT):
+        batch = new_items[start:start + MAX_SOURCE_REFS_PER_EVENT]
+        if source_sink is not None:
+            source_sink({'type': 'web.sources', 'payload': {'items': batch}})
+        # 只记住已写出的批次，写入中断时重试仍能补齐缺失的出处。
+        by_url.update((item['url'], item) for item in batch)
+
+
+def create_web_server(*, base_url, api_key, model, run_state=None, source_sink=None):
     """绑定本轮搜索模型与部署凭据，只开放公开检索词及思考开关。"""
     run_state = {} if run_state is None else run_state
-    budget = run_state.setdefault('web_search', {'used': 0})
+    state = run_state.setdefault('web_search', {'used': 0, 'by_url': {}})
     spec = operation('web', 'search')
-    @sdk_tool(spec.ref, spec.description, spec.input_schema)
+    @sdk_tool(spec.ref, spec.description, spec.input_schema, run_only=True)
     async def search(arguments):
         """并行检索一组不同问题，按检索词返回来源摘要；不返回思考块。"""
         try:
@@ -116,8 +151,8 @@ def create_web_server(*, base_url, api_key, model, run_state=None):
             if type(thinking) is not bool:
                 raise ValueError('thinking 须为布尔值')
 
-            accepted = normalized[:max(0, MAX_SEARCH_QUERIES - budget['used'])]
-            budget['used'] += len(accepted)
+            accepted = normalized[:max(0, MAX_SEARCH_QUERIES - state['used'])]
+            state['used'] += len(accepted)
 
             async def search_one(query):
                 try:
@@ -129,6 +164,7 @@ def create_web_server(*, base_url, api_key, model, run_state=None):
                         'sources': result['sources'][:5]}
 
             completed = await asyncio.gather(*(search_one(query) for query in accepted))
+            _attach_source_refs(completed, state['by_url'], source_sink)
             results = {item['query']: item for item in completed}
             for query in normalized[len(accepted):]:
                 results[query] = {
@@ -163,5 +199,5 @@ def provide_tool(definition, context):
         return None
     services = context.get('operation_services')
     run_state = services.run_state if services is not None else None
-    return definition.ref, create_web_server(base_url=search[0], api_key=search[1],
-                                             model=context['model'], run_state=run_state)
+    return definition.ref, create_web_server(base_url=search[0], api_key=search[1], model=context['model'],
+                                             run_state=run_state, source_sink=context.get('source_sink'))

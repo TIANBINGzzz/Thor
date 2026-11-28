@@ -1,14 +1,126 @@
 import asyncio
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx
 
-from tools.web_search import search_web, create_web_server
+from runtime.claude_sdk import SDKToolScope
+from runtime.tool_catalog import TOOL_CATALOG
+from tools.web_search import search_web, create_web_server, provide_tool
+
+
+def attached_web_tool(run_state, source_sink):
+    settings = {'baseUrl': 'https://example.maas.aliyuncs.com/apps/anthropic', 'apiKey': 'model-secret'}
+    with patch('tools.web_search.deployment_section', return_value=settings), \
+            patch('tools.web_search.create_sdk_mcp_server', side_effect=lambda name, **kw: kw['tools'][0]):
+        _, tool = provide_tool(TOOL_CATALOG.resolve('web'), {
+            'model': 'qwen', 'source_sink': source_sink, 'operation_services': SimpleNamespace(run_state=run_state)})
+    return tool
 
 
 class WebSearchTests(unittest.IsolatedAsyncioTestCase):
+    async def test_model_and_public_event_agree_on_verified_source_before_tool_returns(self):
+        events = []
+        tool = attached_web_tool({}, events.append)
+        response = {'content': [
+            {'type': 'server_tool_use', 'id': 's1', 'name': 'web_search'},
+            {'type': 'web_search_tool_result', 'tool_use_id': 'other', 'content': [
+                {'type': 'web_search_result', 'url': 'https://unverified.test'}]},
+            {'type': 'web_search_tool_result', 'tool_use_id': 's1', 'content': [
+                {'type': 'web_search_result', 'url': 'file:///not-a-web-source'},
+                {'type': 'web_search_result', 'url': 'https://user:private@example.org/a'},
+                {'type': 'web_search_result', 'url': 'https://example.org:broken/port'},
+                {'type': 'web_search_result', 'url': 'https://example.org/a\nb'},
+                {'type': 'web_search_result', 'url': 'https://example.org/policy', 'title': '政策原文',
+                 'page_age': '2026-09-22', 'encrypted_content': 'upstream-only'}]},
+            {'type': 'text', 'text': '搜索摘要，含未核验链接 https://summary-link.test'},
+        ]}
+        client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=response)))
+        with patch('tools.web_search.httpx.AsyncClient', return_value=client):
+            result = await tool.handler({'queries': ['本轮检索词']})
+
+        expected = {'ref': 'w1', 'kind': 'web', 'title': '政策原文', 'url': 'https://example.org/policy',
+                    'pageAge': '2026-09-22'}
+        self.assertEqual(events, [{'type': 'web.sources', 'payload': {'items': [expected]}}])
+        group = json.loads(result['content'][0]['text'])['results'][0]
+        self.assertEqual(group['sources'], [{**expected, 'citation': '[^w1]'}])
+        self.assertEqual(group['query'], '本轮检索词')
+        self.assertIn('搜索摘要', group['summary'])
+
+    async def test_concurrent_calls_and_later_server_reuse_first_snapshot_of_same_url(self):
+        run_state, events = {}, []
+        first = attached_web_tool(run_state, events.append)
+        second = attached_web_tool(run_state, events.append)
+        async def search(query, **kwargs):
+            await asyncio.sleep(0)
+            return {'summary': '摘要', 'sources': [{'title': query, 'url': 'https://example.org/shared'}]}
+
+        with patch('tools.web_search.search_web', side_effect=search):
+            results = await asyncio.gather(first.handler({'queries': ['甲', '乙']}), second.handler({'queries': ['丙']}))
+            results.append(await attached_web_tool(run_state, events.append).handler({'queries': ['丁']}))
+        self.assertEqual(len(events), 1)
+        snapshots = events[0]['payload']['items']
+        self.assertEqual(len(snapshots), 1)
+        self.assertEqual(snapshots[0]['ref'], 'w1')
+        self.assertNotIn('pageAge', snapshots[0])
+        for result in results:
+            for group in json.loads(result['content'][0]['text'])['results']:
+                self.assertEqual(group['sources'], [{**snapshots[0], 'citation': '[^w1]'}])
+
+    async def test_new_source_events_split_at_twenty_and_next_run_starts_at_one(self):
+        events = []
+        tool = attached_web_tool({}, events.append)
+        async def search(query, **kwargs):
+            return {'summary': '', 'sources': [{'title': str(i), 'url': f'https://example.org/{query}/{i}'}
+                                                for i in range(5)]}
+
+        with patch('tools.web_search.search_web', side_effect=search):
+            await tool.handler({'queries': ['a', 'b', 'c', 'd', 'e']})
+            await tool.handler({'queries': ['b']})
+            next_events = []
+            await attached_web_tool({}, next_events.append).handler({'queries': ['e']})
+        self.assertEqual([len(event['payload']['items']) for event in events], [20, 5])
+        self.assertEqual(events[-1]['payload']['items'][-1]['ref'], 'w25')
+        first_next = next_events[0]['payload']['items'][0]
+        self.assertEqual((first_next['ref'], first_next['url']), ('w1', 'https://example.org/e/0'))
+
+    async def test_retry_after_interrupted_publication_only_publishes_missing_sources(self):
+        run_state, events = {}, []
+        def interrupted_sink(event):
+            if events:
+                raise ValueError('第二批事件未写入')
+            events.append(event)
+        async def search(query, **kwargs):
+            return {'summary': '', 'sources': [{'title': str(i), 'url': f'https://example.org/{query}/{i}'}
+                                                for i in range(5)]}
+
+        queries = {'queries': ['a', 'b', 'c', 'd', 'e']}
+        with patch('tools.web_search.search_web', side_effect=search):
+            first = await attached_web_tool(run_state, interrupted_sink).handler(queries)
+            self.assertTrue(first.get('isError'), first)
+            retry = await attached_web_tool(run_state, events.append).handler(queries)
+        self.assertEqual([len(event['payload']['items']) for event in events], [20, 5])
+        last_group = json.loads(retry['content'][0]['text'])['results'][-1]
+        self.assertEqual([source['citation'] for source in last_group['sources']],
+                         ['[^w21]', '[^w22]', '[^w23]', '[^w24]', '[^w25]'])
+
+    async def test_previous_turn_web_tool_cannot_publish_to_a_reused_worker(self):
+        scope, events = SDKToolScope(), []
+        scope.start()
+        with scope.capture():
+            old_tool = attached_web_tool({}, events.append)
+        scope.stop()
+        await scope.drain(timeout_ms=1000)
+        scope.start()
+        with patch('tools.web_search.search_web', return_value={
+                'summary': '旧轮摘要', 'sources': [{'title': '旧来源', 'url': 'https://example.org/old'}]}):
+            late = await old_tool.handler({'queries': ['迟到调用']})
+        scope.stop()
+        self.assertTrue(late.get('isError'), late)
+        self.assertEqual(events, [])
+
     async def test_mcp_thinking_switch_keeps_reasoning_private(self):
         for switch in (None, False, True):
             with self.subTest(thinking=switch):

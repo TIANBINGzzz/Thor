@@ -25,14 +25,13 @@ class KnowledgeSession:
     async def search(self, query, *, purpose=None, limit=None):
         if not isinstance(query, str) or not query.strip():
             raise ValueError('knowledge_query_required')
-        purposes = {item['ref'] for item in self.configuration['purposes']}
+        purposes = {library['purposeRef'] for library in self.configuration['libraries']}
         if purpose is not None and purpose not in purposes:
             raise ValueError('knowledge_purpose_unavailable')
 
         libraries = [item for item in self.configuration['libraries']
                      if purpose is None or item['purposeRef'] == purpose]
         output_libraries = []
-        new_snapshots = []
         seen_this_search = set()
         for library in libraries:
             connection = self.configuration['connections'][library['connectionRef']]
@@ -41,6 +40,7 @@ class KnowledgeSession:
             hits = await provider.search(connection, library, query.strip(), match_count,
                                          client_factory=self.client_factory)
             results = []
+            pending = []
             for hit in hits:
                 chunk_key = (library['connectionRef'], library['externalId'], hit['chunkId'])
                 if chunk_key in seen_this_search:
@@ -48,11 +48,9 @@ class KnowledgeSession:
                 seen_this_search.add(chunk_key)
                 snapshot = self._snapshots_by_chunk.get(chunk_key)
                 if snapshot is None:
-                    ref = f'k{len(self._chunks_by_ref) + 1}'
+                    ref = f'k{len(self._chunks_by_ref) + len(pending) + 1}'
                     snapshot = _source_snapshot(ref, library, hit)
-                    self._chunks_by_ref[ref] = chunk_key
-                    self._snapshots_by_chunk[chunk_key] = snapshot
-                    new_snapshots.append(snapshot)
+                    pending.append((chunk_key, snapshot))
                 ref = snapshot['ref']
                 results.append({
                     'ref': ref,
@@ -65,13 +63,19 @@ class KnowledgeSession:
                     'sources': snapshot['sources'],
                     'score': hit['score'],
                 })
+                # WeKnora 会在 match_count 条召回结果后追加父块或相邻块。
+                if len(results) == match_count:
+                    break
+            # 先发本库出处再登记编号，另一库失败、同轮重试或并发检索时仍可解析正文引用。
+            for start in range(0, len(pending), MAX_SOURCE_REFS_PER_EVENT):
+                batch = pending[start:start + MAX_SOURCE_REFS_PER_EVENT]
+                self.event_sink({'type': 'knowledge.sources',
+                                 'payload': {'items': [snapshot for _, snapshot in batch]}})
+                for chunk_key, snapshot in batch:
+                    self._chunks_by_ref[snapshot['ref']] = chunk_key
+                    self._snapshots_by_chunk[chunk_key] = snapshot
             output_libraries.append({'purposeRef': library['purposeRef'], 'libraryName': library['name'], 'results': results})
 
-        for start in range(0, len(new_snapshots), MAX_SOURCE_REFS_PER_EVENT):
-            self.event_sink({
-                'type': 'knowledge.sources',
-                'payload': {'items': new_snapshots[start:start + MAX_SOURCE_REFS_PER_EVENT]},
-            })
         return {'libraries': output_libraries}
 
     async def read(self, ref):
@@ -95,6 +99,7 @@ def _source_snapshot(ref, library, result):
     sources = [_normalize_locator(item) for item in locators[:MAX_SOURCE_LOCATORS]]
     return {
         'ref': ref,
+        'kind': 'knowledge',
         'libraryName': library['name'],
         'documentTitle': result['documentTitle'],
         'excerpt': content[:MAX_SOURCE_QUOTE],
@@ -147,17 +152,26 @@ def provide_tool(definition, context):
     configuration = context['knowledge']
     if not configuration['libraries']:
         return None
-    session = KnowledgeSession(configuration, context['run_id'], context['knowledge_sink'])
+    session = KnowledgeSession(configuration, context['run_id'], context['source_sink'])
     search_spec = operation('knowledge', 'knowledge_search')
     read_spec = operation('knowledge', 'knowledge_read')
 
-    @sdk_tool(search_spec.ref, search_spec.description, search_spec.input_schema)
+    # 只有一种可用用途时直接搜索；多种时只向模型声明本轮可选值。
+    purposes = sorted({lib['purposeRef'] for lib in configuration['libraries']})
+    properties = dict(search_spec.input_schema['properties'])
+    if len(purposes) == 1:
+        del properties['purpose']
+    else:
+        properties['purpose'] = {**properties['purpose'], 'enum': purposes}
+
+    @sdk_tool(search_spec.ref, search_spec.description,
+              {**search_spec.input_schema, 'properties': properties}, run_only=True)
     async def search(arguments):
         result = await session.search(arguments['query'], purpose=arguments.get('purpose'),
                                       limit=arguments.get('limit'))
         return {'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=False)}]}
 
-    @sdk_tool(read_spec.ref, read_spec.description, read_spec.input_schema)
+    @sdk_tool(read_spec.ref, read_spec.description, read_spec.input_schema, run_only=True)
     async def read(arguments):
         result = await session.read(arguments['ref'])
         return {'content': [{'type': 'text', 'text': json.dumps(result, ensure_ascii=False)}]}

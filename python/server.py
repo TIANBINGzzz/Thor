@@ -29,6 +29,7 @@ from runtime.config import load_execution_entry, runtime_mode_for, prepare_capab
 from runtime.auth import JWTError, verify_observation_jwt, verify_run_jwt, verify_session_read_jwt
 from runtime.file_download import FileDownloader, FetchedFile
 from runtime.capabilities import CAPABILITIES
+from runtime.citations import SOURCE_KINDS, answer_resources
 from runtime.mcp_auth import validate_capability_credentials
 from runtime.protocol import AgentRunRequest, ProtocolError, SteeringRequest
 from runtime.process import stream_agent, ClientWorkerProcess
@@ -323,7 +324,7 @@ def _public_internal_event(run_id: str, raw: dict[str, Any]) -> dict[str, Any] |
     raw_type = str(raw.get("type") or "activity")
     if raw_type == "thinking":
         return None
-    if raw_type == "knowledge.sources":
+    if raw_type in SOURCE_KINDS:
         return {"runId": run_id, "type": raw_type,
                 "payload": {"items": raw["payload"]["items"]}}
     if raw_type == "text":
@@ -478,7 +479,7 @@ async def _handle_agent_event(run_id: str, raw: dict[str, Any]) -> None:
     if raw.get('type') in {'performance', 'diagnostic', 'assistant_turn'}:
         _record_observation(run_id, raw)
         return
-    if raw.get('type') == 'knowledge.sources':
+    if raw.get('type') in SOURCE_KINDS:
         await _publish_internal_event(run_id, _public_internal_event(run_id, raw))
         return
     timing = RUN_TIMINGS.get(run_id)
@@ -509,6 +510,10 @@ async def _finish_run(run_id: str, event: dict[str, Any]) -> None:
     if any(item['status'] in {'pending', 'uploading'} for item in delivery.list(run_id)):
         await _run_phase(run_id, {'name': 'saving_files'})
     await delivery.wait(run_id)
+    if event['type'] == 'run.completed':
+        resources = await asyncio.to_thread(answer_resources, RUN_STORE, run_id)
+        event = {**event, 'payload': {**event.get('payload', {}), 'retrieverResources': resources}}
+    # 组装期间取消可能已收尾，写入前重新读取状态。
     current = RUN_STORE.get_run(run_id)
     if current and current['status'] not in TERMINAL_RUN_STATUSES:
         status = {'run.completed': 'succeeded', 'run.failed': 'failed', 'run.cancelled': 'cancelled'}[event['type']]

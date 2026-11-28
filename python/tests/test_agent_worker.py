@@ -163,10 +163,11 @@ class AgentWorkerTests(unittest.TestCase):
                 'tools.web_search.create_web_server', wraps=create_web_server) as create:
             options = build_options({'capability_ref': 'conversation', 'model': 'selected-model',
                                      'credentials': {'platformBearer': 'business-secret'}})
-        self.assertEqual(create.call_args.kwargs, {
-            'base_url': values['ANTHROPIC_BASE_URL'], 'api_key': 'model-secret',
-            'model': load_execution_entry('conversation')['capability']['runtime']['model'],
-            'run_state': {'web_search': {'used': 0}}})
+        received = create.call_args.kwargs
+        self.assertEqual(received['base_url'], values['ANTHROPIC_BASE_URL'])
+        self.assertEqual(received['api_key'], 'model-secret')
+        self.assertEqual(received['model'], load_execution_entry('conversation')['capability']['runtime']['model'])
+        self.assertNotIn('business-secret', str(received))
         self.assertNotIn('headers', options.mcp_servers['web'])
         self.assertNotIn('business-secret', str(options.mcp_servers['web']))
 

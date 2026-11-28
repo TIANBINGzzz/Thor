@@ -744,7 +744,9 @@ class SessionActor:
                         raise SessionActorError("Claude Client 执行失败", code=str(event.get("code") or "sdk_execution_error"))
                     if event_type == "worker_exit":
                         raise ClientWorkerError("Client worker 已退出", code="worker_exited")
-                    if event_type in {"init", "text", "thinking", "tool_use", "tool_result", "activity", "tool_progress", "result", "error", "artifact.published", 'performance', 'diagnostic', 'assistant_turn'}:
+                    if event_type in {"init", "text", "thinking", "tool_use", "tool_result", "activity", "tool_progress",
+                                      "result", "error", "artifact.published", "knowledge.sources", "web.sources",
+                                      "performance", "diagnostic", "assistant_turn"}:
                         if event_type in {'result', 'error'}:
                             self._accepts_steering = False
                         if event_type == 'text' and isinstance(event.get('text'), str) and event['text'].strip():
