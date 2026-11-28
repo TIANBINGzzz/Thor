@@ -46,7 +46,6 @@ class WeKnoraProvider:
         )
         return [{
             'chunkId': item['id'],
-            'documentId': item['knowledge_id'],
             'chunkIndex': item['chunk_index'],
             'documentTitle': item['knowledge_title'] or item['knowledge_filename'],
             'content': item['content'],

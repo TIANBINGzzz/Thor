@@ -1,6 +1,7 @@
+import asyncio
 import json
 import unittest
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 
 import httpx
 
@@ -81,8 +82,8 @@ class KnowledgeAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('source_hash', json.dumps(snapshot))
         self.assertEqual(snapshot['sources'][0]['label'], '第 3 页')
         self.assertEqual(snapshot['sources'][4]['label'], '字符 25-48')
-        self.assertEqual(events[0]['_source_records'][0]['chunk_id'], 'chunk-1')
-        self.assertNotIn('source_locators', json.dumps(events[0]['_source_records'][0]))
+        for private_value in ('external-kb', 'chunk-1', 'doc-1', 'private-source', 'private-hash', 'retrieve-key'):
+            self.assertNotIn(private_value, json.dumps(events))
 
     async def test_search_uses_all_purposes_when_omitted_and_passes_library_tags(self):
         from runtime.knowledge import KnowledgeSession
@@ -133,49 +134,34 @@ class KnowledgeAdapterTests(unittest.IsolatedAsyncioTestCase):
 
         transport = httpx.MockTransport(respond)
         client_factory = lambda **kwargs: httpx.AsyncClient(transport=transport, **kwargs)
-        session = KnowledgeSession(knowledge_config(), 'run-read', lambda event: None,
-                                   client_factory=client_factory)
-        await session.search('政策问题', purpose='policy')
+        events = []
+        session = KnowledgeSession(knowledge_config(), 'run-read', events.append, client_factory=client_factory)
+        for query in ('政策问题', '这条政策适用于谁'):
+            output = await session.search(query, purpose='policy')
+            self.assertEqual(output['libraries'][0]['results'][0]['ref'], 'k1')
+        self.assertEqual(len(events), 1)
         content = await session.read('k1')
         self.assertEqual(content, {'ref':'k1','libraryName':'政策库','documentTitle':'标题 1',
                                    'content':'分块完整正文'})
+        next_run = KnowledgeSession(knowledge_config(), 'next-run', events.append, client_factory=client_factory)
+        with self.assertRaises(KeyError):
+            await next_run.read('k1')
 
-    def test_public_event_translation_drops_private_source_records(self):
-        from server import _public_internal_event
-
-        snapshot = {'ref':'k1','libraryName':'政策库','documentTitle':'政策.pdf',
-                    'excerpt':'原文','excerptTruncated':False,'sources':[],'moreLocations':0}
-        raw = {'type':'knowledge.sources','payload':{'items':[snapshot]},
-               '_source_records':[{'external_library_id':'private-kb','chunk_id':'private-chunk'}]}
-        public = _public_internal_event('run-knowledge', raw)
-        self.assertEqual(public, {'runId':'run-knowledge','type':'knowledge.sources',
-                                  'payload':{'items':[snapshot]}})
-        self.assertNotIn('private-kb', json.dumps(public))
-        self.assertNotIn('private-chunk', json.dumps(public))
-
-    async def test_agent_event_stores_private_mapping_and_publishes_only_snapshot(self):
+    async def test_agent_event_broadcasts_and_replays_public_snapshot(self):
         from runtime.run_store import RunStore
         import server
 
-        store = RunStore(':memory:')
-        store.create_run('run-knowledge', status='running', tenant_id='school')
         snapshot = {'ref':'k1','libraryName':'政策库','documentTitle':'政策.pdf',
                     'excerpt':'引用原文','excerptTruncated':False,'sources':[],'moreLocations':0}
-        raw = {'type':'knowledge.sources','payload':{'items':[snapshot]},
-               '_source_records':[{'ref':'k1','connection_ref':'school','library_ref':'policy',
-                   'external_library_id':'private-kb','knowledge_id':'private-doc','chunk_id':'private-chunk',
-                   'chunk_index':1,'snapshot':snapshot}]}
+        subscriber = asyncio.Queue()
         with (
+            RunStore(':memory:') as store,
             patch.object(server, 'RUN_STORE', store),
-            patch.object(server, '_notify_stored_event', new=AsyncMock()),
+            patch.dict(server.internal_subscribers, {'run-knowledge': {subscriber}}),
         ):
-            await server._handle_agent_event('run-knowledge', raw)
-
-        saved = store._connection.execute(
-            'SELECT external_library_id,chunk_id FROM run_knowledge_sources').fetchone()
-        event = store.events_after('run-knowledge')[0]
-        self.assertEqual(saved['external_library_id'], 'private-kb')
-        self.assertEqual(saved['chunk_id'], 'private-chunk')
-        self.assertNotIn('private-kb', json.dumps(event))
-        self.assertNotIn('private-chunk', json.dumps(event))
-        store.close()
+            store.create_run('run-knowledge', status='running', tenant_id='school')
+            await server._handle_agent_event('run-knowledge', {'type':'knowledge.sources','payload':{'items':[snapshot]}})
+            event = subscriber.get_nowait()
+            self.assertEqual(event['type'], 'knowledge.sources')
+            self.assertEqual(event['payload']['items'], [snapshot])
+            self.assertEqual(store.events_after('run-knowledge'), [event])

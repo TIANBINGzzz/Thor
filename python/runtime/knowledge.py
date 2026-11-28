@@ -1,4 +1,4 @@
-"""通过 WeKnora REST API 检索授权库并保存本 Run 的分块引用。"""
+"""检索授权知识库，在本轮内存中解析分块引用并发布公开出处。"""
 
 import json
 import httpx
@@ -19,8 +19,8 @@ class KnowledgeSession:
         self.run_id = run_id
         self.event_sink = event_sink
         self.client_factory = client_factory
-        self._sources = {}
-        self._dedupe = {}
+        self._chunks_by_ref = {}
+        self._snapshots_by_chunk = {}
 
     async def search(self, query, *, purpose=None, limit=None):
         if not isinstance(query, str) or not query.strip():
@@ -33,7 +33,6 @@ class KnowledgeSession:
                      if purpose is None or item['purposeRef'] == purpose]
         output_libraries = []
         new_snapshots = []
-        new_records = []
         seen_this_search = set()
         for library in libraries:
             connection = self.configuration['connections'][library['connectionRef']]
@@ -43,29 +42,18 @@ class KnowledgeSession:
                                          client_factory=self.client_factory)
             results = []
             for hit in hits:
-                key = (library['connectionRef'], library['externalId'], hit['chunkId'])
-                if key in seen_this_search:
+                chunk_key = (library['connectionRef'], library['externalId'], hit['chunkId'])
+                if chunk_key in seen_this_search:
                     continue
-                seen_this_search.add(key)
-                ref = self._dedupe.get(key)
-                if ref is None:
-                    ref = f'k{len(self._sources) + 1}'
+                seen_this_search.add(chunk_key)
+                snapshot = self._snapshots_by_chunk.get(chunk_key)
+                if snapshot is None:
+                    ref = f'k{len(self._chunks_by_ref) + 1}'
                     snapshot = _source_snapshot(ref, library, hit)
-                    record = {
-                        'ref': ref,
-                        'connection_ref': library['connectionRef'],
-                        'library_ref': library['ref'],
-                        'external_library_id': library['externalId'],
-                        'knowledge_id': hit['documentId'],
-                        'chunk_id': hit['chunkId'],
-                        'chunk_index': hit['chunkIndex'],
-                        'snapshot': snapshot,
-                    }
-                    self._dedupe[key] = ref
-                    self._sources[ref] = (connection, library, record)
+                    self._chunks_by_ref[ref] = chunk_key
+                    self._snapshots_by_chunk[chunk_key] = snapshot
                     new_snapshots.append(snapshot)
-                    new_records.append(record)
-                snapshot = self._sources[ref][2]['snapshot']
+                ref = snapshot['ref']
                 results.append({
                     'ref': ref,
                     'citation': f'[^{ref}]',
@@ -83,18 +71,20 @@ class KnowledgeSession:
             self.event_sink({
                 'type': 'knowledge.sources',
                 'payload': {'items': new_snapshots[start:start + MAX_SOURCE_REFS_PER_EVENT]},
-                '_source_records': new_records[start:start + MAX_SOURCE_REFS_PER_EVENT],
             })
         return {'libraries': output_libraries}
 
     async def read(self, ref):
-        connection, library, record = self._sources[ref]
+        chunk_key = self._chunks_by_ref[ref]
+        connection_ref, _, chunk_id = chunk_key
+        connection = self.configuration['connections'][connection_ref]
+        snapshot = self._snapshots_by_chunk[chunk_key]
         content = await PROVIDERS[connection['provider']].read(
-            connection, record['chunk_id'], client_factory=self.client_factory)
+            connection, chunk_id, client_factory=self.client_factory)
         return {
             'ref': ref,
-            'libraryName': library['name'],
-            'documentTitle': record['snapshot']['documentTitle'],
+            'libraryName': snapshot['libraryName'],
+            'documentTitle': snapshot['documentTitle'],
             'content': content,
         }
 

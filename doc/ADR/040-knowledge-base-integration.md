@@ -5,7 +5,7 @@
 | 决策日期 | 2026-11-24 |
 | 决策状态 | 已采纳 |
 | 实现状态 | Python Runtime 已落地；59 配置表已改为 `runtime_*` 并创建四张知识库表。Java 消息保存、前端展示和预览代理未实现 |
-| 最近核对 | 2026-11-25，WeKnora v0.9.1（提交 71c32af）、Runtime 代码及 59 数据库 |
+| 最近核对 | 2026-11-28 核对 Python 引用与重放。2026-11-25 核对 WeKnora v0.9.1（提交 71c32af）及 59 配置库 |
 | 替代的旧 ADR | 无 |
 | 被哪份 ADR 替代 | 无 |
 
@@ -24,7 +24,7 @@ WeKnora 权限调研（源码核对）：
 - 部署形态：SaaS 多校共用一套 Runtime，按每轮业务 Token 解析的学校选择连接；本地部署一客户一套 Runtime。两种形态用同一套表，连接的学校字段都填具体 `tenantId` 或 `*`。
 - 每校一个 WeKnora 空间，公共政策单独一个空间。WeKnora 只能逐空间创建，由自建的批量开通任务用一个专用普通账号的 JWT 逐校调用，并调大建空间配额；不用平台级 Key 建空间，不开跨空间超级用户。
 - Runtime 每个空间只持有一把 `retrieve` Key，不设库白名单，授权边界即学校空间：同校用户共享校内全部知识，不宣称用途级或库级隔离。`ingest` Key 和开通账号归 Java 管理端，不进 Runtime 配置库。
-- 检索由 Runtime 直接调用 WeKnora，不经 Java 代理；Java 负责认证和业务授权，并在消息/Run 业务记录关联已认证的 `userCode`。Runtime 以 JWT `sub` 关联用户、能力和实际检索的库与分块；`userCode` 不传给 Runtime、模型或 WeKnora，首期不按用户隔离。
+- Runtime 直接调用 WeKnora 检索。Java 负责认证和业务授权，在消息/Run 业务记录关联已认证的 `userCode`。Runtime 以 JWT `sub` 关联用户和 Run，检索与分块读取在当轮授权的库内执行。首期校内用户共享本校知识库。
 - 配置库新增四张与供应商无关的表：连接、用途、库、能力与用途的关联。能力绑定用途，不绑定具体库；学校归属记在连接上。详细字段和原因见[知识库接入契约](../specs/knowledge-base-connections.md)。
 - 供应商差异只出现在适配器代码、连接的 `provider/credentials/config` 取值和库的 `external_id` 取值。检索使用 WeKnora `hybrid-search`，每个结果按一个分块登记 Run 内引用号；单分块可有多个 locator。模型用引用号标注依据，Runtime 发送字段归一化的出处摘要但不改写原文，Java 将正文实际引用的摘要随消息长期保存，规则见契约“引用与出处”。
 - 未选：能力直接绑库，因为每校每能力都要一行，且新开学校要改能力；按校建 WeKnora 账号，因为开通和凭据管理成本随学校数增长；校内每个用途一把带白名单的 Key，作为敏感库的可选加固，不作默认。
@@ -37,7 +37,7 @@ WeKnora 权限调研（源码核对）：
 - 运维验收：Java 平台任务逐校调用 WeKnora 建空间、建只读/写入 Key 并登记连接；重复提交幂等、超时后先查询/对账，无法确认时暂停人工处理，不盲目重建；开通账号受保护并支持 Key 轮换。Runtime 配置表不承载开通任务状态。
 - WeKnora v0.9.1 内置 PDF 解析器也提供页码；文本页通常带区域框，扫描页只有页码。引用位置、结构化快照及 `partial`/缺定位降级规则见知识库契约；预览代理不在首期。
 - Python 验证：知识库配置、租户筛选、WeKnora 请求映射、出处事件、私有分块映射及 24 小时清理测试通过；59 的 10 张既有配置表已原子改名并保留行数，四张知识库表已创建为空。真实 59 WeKnora 探测到达本地 API，但登录返回 HTTP 401，尚未完成真实检索和分块读取验收。
-- Java 消息 `retrieverResources` 是引用快照长期保存的唯一权威副本。Runtime 的 `run_events` 和临时引用映射在 Run 终态后保留 24 小时，随后由 RunStore 通用清理器一并删除；SSE 超期不保证重放，运行索引、SDK transcript、工作区和 Artifact 按各自生命周期保留。
+- 供 `knowledge_read` 使用的私有分块映射只在本 Run 的 Worker 内存中维护。RunStore 通过 `run_events` 提供公开出处重放，终态后保留 24 小时。Java 消息 `retrieverResources` 是长期引用快照的权威副本。
 - 尚未验证：平台级 Key 在目标空间内的实际权限、跨空间 403 的实测取证、真实检索质量及吞吐（WeKnora 检索接口无全局限流）。
 
 ## 工程要求检查
@@ -45,6 +45,6 @@ WeKnora 权限调研（源码核对）：
 | 要求 | 状态 | 依据与差距 |
 | --- | --- | --- |
 | REQ-001 | Python 部分满足 | Runtime 只读取加密的 WeKnora `retrieve` Key，学校范围来自已验 JWT tenant；Key 不进入模型或公共事件。差距：Java 授权/撤销、Key 轮换和真实生产链路仍需验收 |
-| REQ-002 | Python 部分满足 | Capability 绑定用途，Runtime 按租户解析私有/共享库；公共事件只发归一化快照，私有 ID 留在 RunStore。差距：Java 按实际引用长期保存、跨校负向真实验收和前端渲染 |
+| REQ-002 | Python 部分满足 | Capability 绑定用途，Runtime 按租户解析私有/共享库。分块映射仅存于当轮内存，公开事件只含归一化快照。Java 按实际引用保存消息、跨校真实验收和前端渲染仍待接入验证 |
 
 状态变更：2026-11-25，已采纳；Python Runtime 实现完成，外部控制面和 UI 链路仍未实现。

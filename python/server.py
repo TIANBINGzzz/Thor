@@ -479,7 +479,6 @@ async def _handle_agent_event(run_id: str, raw: dict[str, Any]) -> None:
         _record_observation(run_id, raw)
         return
     if raw.get('type') == 'knowledge.sources':
-        RUN_STORE.save_knowledge_sources(run_id, raw['_source_records'])
         await _publish_internal_event(run_id, _public_internal_event(run_id, raw))
         return
     timing = RUN_TIMINGS.get(run_id)
