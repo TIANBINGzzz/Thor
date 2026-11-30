@@ -390,7 +390,7 @@ async def _publish_internal_event(run_id: str, event: dict[str, Any]) -> dict[st
 
 
 async def _notify_stored_event(stored: dict[str, Any]) -> None:
-    """产物状态与事件已在同一事务提交，这里只通知订阅者，不重复写事件。"""
+    """只通知订阅者已经提交的事件，不重复写入 RunStore。"""
     run_id = stored['runId']
     try:
         if OBSERVATION.enabled:
@@ -513,18 +513,9 @@ async def _finish_run(run_id: str, event: dict[str, Any]) -> None:
     if event['type'] == 'run.completed':
         resources = await asyncio.to_thread(answer_resources, RUN_STORE, run_id)
         event = {**event, 'payload': {**event.get('payload', {}), 'retrieverResources': resources}}
-    # 组装期间取消可能已收尾，写入前重新读取状态。
-    current = RUN_STORE.get_run(run_id)
-    if current and current['status'] not in TERMINAL_RUN_STATUSES:
-        status = {'run.completed': 'succeeded', 'run.failed': 'failed', 'run.cancelled': 'cancelled'}[event['type']]
-        sequence = current['lastSequence']
-        RUN_STORE.settle_steering(run_id)
-        steering_events = RUN_STORE.events_after(run_id, sequence)
-        # 结算回执和封闭状态之间不让出协程，迟到确认不能出现在 Run 终态后。
-        RUN_STORE.update_status(run_id, status, error=event.get('payload', {}).get('code'))
-        for stored in steering_events:
-            await _notify_stored_event(stored)
-        await _publish_internal_event(run_id, event)
+    terminal = with_display_name({'protocolVersion': 'agent-events/v1', **event})
+    for stored in RUN_STORE.finish_run(run_id, terminal):
+        await _notify_stored_event(stored)
 
 
 def _create_session_manager() -> SessionManager:

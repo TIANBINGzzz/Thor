@@ -181,19 +181,15 @@ class RunStore:
         """同一事务保存产物状态和对应事件；外部通知失败后仍可查询和回放。"""
         run_id = _validate_run_id(record['runId'])
         artifact_id = _validate_run_id(record['artifactId'])
-        with self._lock:
+        with self._lock, self._connection:
             existing = self.artifact(artifact_id)
             if existing and existing['runId'] != run_id:
                 raise ValueError('artifact owner mismatch')
-            try:
-                self._connection.execute(
-                    'INSERT INTO artifacts VALUES (?,?,?,?) ON CONFLICT(artifact_id) DO UPDATE SET status=excluded.status, record_json=excluded.record_json',
-                    (artifact_id, run_id, record['status'], _json(record)),
-                )
-                return self.append_event(run_id, event)
-            except BaseException:
-                self._connection.rollback()
-                raise
+            self._connection.execute(
+                'INSERT INTO artifacts VALUES (?,?,?,?) ON CONFLICT(artifact_id) DO UPDATE SET status=excluded.status, record_json=excluded.record_json',
+                (artifact_id, run_id, record['status'], _json(record)),
+            )
+            return self._insert_event(run_id, event)
 
     def find_workspace(self, tenant_id: str, user_id: str, session_kind: str, session_id: str) -> str | None:
         """只查可信会话绑定，避免已有会话消耗空白池。"""
@@ -452,6 +448,24 @@ class RunStore:
             row = self._connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             return self._run_row(row)
 
+    def finish_run(self, run_id: str, event: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """同一事务结算待确认引导、保存 Run 终态和终态事件，提交后按序返回待通知事件。"""
+        run_id = _validate_run_id(run_id)
+        status = {'run.completed': 'succeeded', 'run.failed': 'failed', 'run.cancelled': 'cancelled'}[event['type']]
+        error = event['payload'].get('code')
+        with self._lock, self._connection:
+            # 取消可能在成功快照组装期间先到；只有第一个收尾事务能改变状态。
+            changed = self._connection.execute(
+                "UPDATE runs SET status=?, error=? WHERE run_id=? AND status NOT IN (?,?,?)",
+                (status, str(error)[:2000] if error else None, run_id, *TERMINAL_STATUSES),
+            )
+            if not changed.rowcount:
+                return []
+            events = [self._write_steering_status(run_id, row['message_id'], 'unknown', 'run_ended')
+                      for row in self._pending_steering(run_id)]
+            events.append(self._insert_event(run_id, event))
+            return events
+
     def cleanup_expired(self, *, now_ms: int | None = None) -> int:
         """删除进入终态满 24 小时的 Run 事件，保留 Run 状态行。"""
         cutoff = (_now_ms() if now_ms is None else now_ms) - 24 * 60 * 60 * 1000
@@ -487,7 +501,7 @@ class RunStore:
         if not isinstance(text, str) or not text.strip() or "\x00" in text:
             raise ValueError("steering text is invalid")
         request_hash = hashlib.sha256(text.encode("utf-8")).hexdigest()
-        with self._lock:
+        with self._lock, self._connection:
             existing = self._connection.execute(
                 "SELECT run_id,message_id,request_hash,status,code FROM run_steering WHERE run_id=? AND message_id=?",
                 (run_id, message_id),
@@ -501,15 +515,11 @@ class RunStore:
             ).fetchone()[0]
             if count >= 100:
                 raise ValueError("steering_limit_reached")
-            try:
-                self._connection.execute(
-                    "INSERT INTO run_steering(run_id,message_id,request_hash,status,code) VALUES(?,?,?,?,NULL)",
-                    (run_id, message_id, request_hash, "accepted"),
-                )
-                self._append_steering_event(run_id, message_id, 'accepted')
-            except BaseException:
-                self._connection.rollback()
-                raise
+            self._connection.execute(
+                "INSERT INTO run_steering(run_id,message_id,request_hash,status,code) VALUES(?,?,?,?,NULL)",
+                (run_id, message_id, request_hash, "accepted"),
+            )
+            self._append_steering_event(run_id, message_id, 'accepted')
             row = self._connection.execute(
                 "SELECT run_id,message_id,status,code FROM run_steering WHERE run_id=? AND message_id=?",
                 (run_id, message_id),
@@ -533,7 +543,7 @@ class RunStore:
             "applied": set(),
             "rejected": set(),
         }
-        with self._lock:
+        with self._lock, self._connection:
             row = self._connection.execute(
                 "SELECT run_id,message_id,status,code FROM run_steering WHERE run_id=? AND message_id=?",
                 (run_id, message_id),
@@ -547,15 +557,7 @@ class RunStore:
             if status not in allowed.get(current, set()):
                 # Worker 确认与控制超时可交错，迟到状态不能覆盖更强的确认。
                 return self._steering_row(row)
-            try:
-                self._connection.execute(
-                    "UPDATE run_steering SET status=?,code=? WHERE run_id=? AND message_id=?",
-                    (status, code, run_id, message_id),
-                )
-                self._append_steering_event(run_id, message_id, status, code)
-            except BaseException:
-                self._connection.rollback()
-                raise
+            self._write_steering_status(run_id, message_id, status, code)
             updated = self._connection.execute(
                 "SELECT run_id,message_id,status,code FROM run_steering WHERE run_id=? AND message_id=?",
                 (run_id, message_id),
@@ -567,24 +569,33 @@ class RunStore:
         if run_id is not None:
             run_id = _validate_run_id(run_id)
         with self._lock:
-            rows = self._connection.execute(
-                "SELECT run_id,message_id FROM run_steering WHERE status IN ('accepted','delivered')"
-                + (" AND run_id=?" if run_id else "") + " ORDER BY rowid",
-                (run_id,) if run_id else (),
-            ).fetchall()
             settled = []
-            for row in rows:
+            for row in self._pending_steering(run_id):
                 result = self.update_steering(row["run_id"], row["message_id"], "unknown", code=code)
                 if result:
                     settled.append(result)
         return settled
 
-    def _append_steering_event(self, run_id: str, message_id: str, status: str, code: str | None = None) -> None:
+    def _pending_steering(self, run_id: str | None) -> list[sqlite3.Row]:
+        return self._connection.execute(
+            "SELECT run_id,message_id FROM run_steering WHERE status IN ('accepted','delivered')"
+            + (" AND run_id=?" if run_id else "") + " ORDER BY rowid",
+            (run_id,) if run_id else (),
+        ).fetchall()
+
+    def _write_steering_status(self, run_id: str, message_id: str, status: str, code: str | None) -> dict[str, Any]:
+        self._connection.execute(
+            "UPDATE run_steering SET status=?,code=? WHERE run_id=? AND message_id=?",
+            (status, code, run_id, message_id),
+        )
+        return self._append_steering_event(run_id, message_id, status, code)
+
+    def _append_steering_event(self, run_id: str, message_id: str, status: str, code: str | None = None) -> dict[str, Any]:
         """与回执同事务写入公共事件，正文只保留在 SDK 会话历史中。"""
         payload = {'messageId': message_id, 'status': status}
         if code:
             payload['code'] = code
-        self.append_event(run_id, with_display_name({
+        return self._insert_event(run_id, with_display_name({
             'protocolVersion': 'agent-events/v1', 'runId': run_id,
             'type': f'steering.{status}', 'payload': payload,
         }))
@@ -615,6 +626,11 @@ class RunStore:
 
     def append_event(self, run_id: str, event: Mapping[str, Any]) -> dict[str, Any]:
         """将输入事件按敏感字段规则过滤后追加到 Run，返回带序号的事件；相同 eventId 返回已有记录。"""
+        with self._lock, self._connection:
+            return self._insert_event(run_id, event)
+
+    def _insert_event(self, run_id: str, event: Mapping[str, Any]) -> dict[str, Any]:
+        """在调用方持锁的事务中写事件和游标，不提交，与对应的业务状态一起生效。"""
         run_id = _validate_run_id(run_id)
         if not isinstance(event, Mapping):
             raise ValueError("event must be an object")
@@ -633,33 +649,31 @@ class RunStore:
         clean_event.pop("event_id", None)
         clean_event["eventId"] = event_id
         clean_event["occurredAt"] = int(occurred)
-        with self._lock:
-            run = self._connection.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone()
-            if run is None:
-                raise KeyError(f"Run not found: {run_id}")
-            existing = self._connection.execute(
-                "SELECT * FROM run_events WHERE run_id = ? AND event_id = ?",
-                (run_id, event_id),
-            ).fetchone()
-            if existing:
-                return self._event_row(existing)
-            sequence = self._connection.execute(
-                "SELECT COALESCE(MAX(sequence), 0) + 1 AS next_sequence FROM run_events WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()["next_sequence"]
-            self._connection.execute(
-                "INSERT INTO run_events(run_id,sequence,event_id,occurred_at,event_json) VALUES (?,?,?,?,?)",
-                (run_id, sequence, event_id, int(occurred), _json(clean_event)),
-            )
-            self._connection.execute(
-                "UPDATE runs SET last_sequence = ?, updated_at = ? WHERE run_id = ?",
-                (sequence, _now_ms(), run_id),
-            )
-            self._connection.commit()
-            row = self._connection.execute(
-                "SELECT * FROM run_events WHERE run_id = ? AND sequence = ?", (run_id, sequence)
-            ).fetchone()
-            return self._event_row(row)
+        run = self._connection.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if run is None:
+            raise KeyError(f"Run not found: {run_id}")
+        existing = self._connection.execute(
+            "SELECT * FROM run_events WHERE run_id = ? AND event_id = ?",
+            (run_id, event_id),
+        ).fetchone()
+        if existing:
+            return self._event_row(existing)
+        sequence = self._connection.execute(
+            "SELECT COALESCE(MAX(sequence), 0) + 1 AS next_sequence FROM run_events WHERE run_id = ?",
+            (run_id,),
+        ).fetchone()["next_sequence"]
+        self._connection.execute(
+            "INSERT INTO run_events(run_id,sequence,event_id,occurred_at,event_json) VALUES (?,?,?,?,?)",
+            (run_id, sequence, event_id, int(occurred), _json(clean_event)),
+        )
+        self._connection.execute(
+            "UPDATE runs SET last_sequence = ?, updated_at = ? WHERE run_id = ?",
+            (sequence, _now_ms(), run_id),
+        )
+        row = self._connection.execute(
+            "SELECT * FROM run_events WHERE run_id = ? AND sequence = ?", (run_id, sequence)
+        ).fetchone()
+        return self._event_row(row)
 
     def events_after(self, run_id: str, after_sequence: int = 0, *, limit: int = 500,
                      event_types: tuple[str, ...] = ()) -> list[dict[str, Any]]:

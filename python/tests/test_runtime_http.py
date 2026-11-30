@@ -1,6 +1,7 @@
 from runtime.asset_registry import read_manifest
 import asyncio
 import json
+import sqlite3
 import tempfile
 import time
 import unittest
@@ -913,6 +914,46 @@ class RuntimeHTTPTests(unittest.TestCase):
         download = self.client.get(f"/internal/v1/runs/run-test/artifacts/{item['artifactId']}/content", headers=self.headers())
         self.assertEqual(download.content, b"result")
         self.assertNotIn(self.temp.name, str(download.headers))
+
+    def test_terminal_write_failure_rolls_back_before_notifying_subscribers(self):
+        self.seed()
+        run_id = 'run-test'
+        self.store.create_steering(run_id, 'pending-guide', '补充条件')
+        web = {'ref': 'w1', 'kind': 'web', 'title': '公告', 'url': 'https://example.org/news'}
+        self.store.append_event(run_id, {'type': 'web.sources', 'payload': {'items': [web]}})
+        self.store.append_event(run_id, {'type': 'message.delta', 'payload': {'textDelta': '查到公告。[^w1]'}})
+        cursor = self.store.get_run(run_id)['lastSequence']
+        subscriber = asyncio.Queue()
+        completed = {'type': 'run.completed', 'runId': run_id, 'payload': {}}
+
+        with patch.dict(server.internal_subscribers, {run_id: {subscriber}}):
+            for write in ("BEFORE INSERT ON run_events WHEN json_extract(NEW.event_json, '$.type') = 'run.completed'",
+                          "BEFORE UPDATE OF status ON runs WHEN NEW.status = 'succeeded'"):
+                with self.subTest(write=write):
+                    self.store._connection.execute(f"""CREATE TEMP TRIGGER reject_terminal {write}
+                        BEGIN SELECT RAISE(ABORT, 'terminal write rejected'); END""")
+                    try:
+                        with self.assertRaisesRegex(sqlite3.IntegrityError, 'terminal write rejected'):
+                            asyncio.run(server._finish_run(run_id, completed))
+                    finally:
+                        self.store._connection.execute("DROP TRIGGER reject_terminal")
+                    self.assertEqual(self.store.get_run(run_id)['status'], 'running')
+                    self.assertEqual(self.store.get_run(run_id)['lastSequence'], cursor)
+                    self.assertEqual(self.store.get_steering(run_id, 'pending-guide')['status'], 'accepted')
+                    self.assertEqual(self.store.events_after(run_id, cursor), [])
+                    self.assertTrue(subscriber.empty())
+
+            asyncio.run(server._finish_run(run_id, completed))
+            asyncio.run(server._finish_run(run_id, {'type': 'run.cancelled', 'runId': run_id, 'payload': {}}))
+
+        response = self.client.get('/internal/v1/runs/run-test/events', params={'afterSequence': cursor},
+                                   headers=self.headers())
+        self.assertEqual(response.status_code, 200)
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith('data: ')]
+        self.assertEqual([e['type'] for e in events], ['steering.unknown', 'run.completed'])
+        self.assertEqual(events[-1]['payload']['retrieverResources'], {'version': 1, 'items': [web]})
+        self.assertEqual([subscriber.get_nowait() for _ in range(subscriber.qsize())], events)
+        self.assertEqual(self.store.get_run(run_id)['status'], 'succeeded')
 
     def test_terminal_sse_keeps_citations_when_markdown_defines_the_same_labels(self):
         self.seed()

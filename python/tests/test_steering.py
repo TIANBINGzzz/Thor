@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 import time
 import unittest
 import uuid
@@ -81,14 +82,19 @@ class SteeringStoreTests(unittest.TestCase):
             "SELECT request_hash FROM run_steering").fetchone()[0])
 
     def test_event_failure_rolls_back_receipt_and_state(self):
-        with patch.object(self.store, 'append_event', side_effect=OSError('disk full')):
-            with self.assertRaises(OSError):
-                self.store.create_steering('run-1', 'message-steer-1', '补充')
+        def reject_events():
+            self.store._connection.execute("""CREATE TEMP TRIGGER reject_receipt BEFORE INSERT ON run_events
+                BEGIN SELECT RAISE(ABORT, 'receipt write rejected'); END""")
+
+        reject_events()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'receipt write rejected'):
+            self.store.create_steering('run-1', 'message-steer-1', '补充')
         self.assertIsNone(self.store.get_steering('run-1', 'message-steer-1'))
+        self.store._connection.execute("DROP TRIGGER reject_receipt")
         self.store.create_steering('run-1', 'message-steer-1', '补充')
-        with patch.object(self.store, 'append_event', side_effect=OSError('disk full')):
-            with self.assertRaises(OSError):
-                self.store.update_steering('run-1', 'message-steer-1', 'delivered')
+        reject_events()
+        with self.assertRaisesRegex(sqlite3.IntegrityError, 'receipt write rejected'):
+            self.store.update_steering('run-1', 'message-steer-1', 'delivered')
         self.assertEqual(self.store.get_steering('run-1', 'message-steer-1')['status'], 'accepted')
 
     def test_restart_settles_inflight_receipt_without_replaying_message_text(self):

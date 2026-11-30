@@ -39,8 +39,7 @@ class KnowledgeRunStoreTests(unittest.TestCase):
             with patch('runtime.run_store._now_ms', return_value=start):
                 store.create_run('knowledge-run', status='running')
                 source = store.append_event('knowledge-run', SOURCE_EVENT)
-                store.update_status('knowledge-run', 'succeeded')
-                completed = store.append_event('knowledge-run', {'type': 'run.completed'})
+                completed, = store.finish_run('knowledge-run', {'type': 'run.completed', 'payload': {}})
                 store.create_run('active-run', status='running')
                 active_source = store.append_event('active-run', SOURCE_EVENT)
 

@@ -53,7 +53,9 @@ Base URL 来自部署配置，JSON 使用 UTF-8，事件使用 SSE。runId 标�
 - `knowledge.sources` 与 `web.sources` 发送本轮新登记的候选出处，`payload.items` 每批最多 20 项。重复命中同一分块或同一网页 URL 时复用 `ref`。实时展示可消费这两类事件，保存完整回答只需消费成功终态。公共工具状态只提供 toolKey 和显示名，公共出处只提供归一化快照。思考、内部工具名、原始参数和结果、Prompt、内部路径、供应商标识及凭据不作为公开字段发送。
 - `kind:"knowledge"` 的 `kN` 快照包含库名、文档名、摘录和原文位置，见[知识库契约](knowledge-base-connections.md#引用与出处)。`kind:"web"` 的 `wN` 快照含 `ref`、`title`（可为空）、`url`（检索供应商提供的 HTTP(S) 链接）及可选 `pageAge`。`pageAge` 是供应商给出的页面时间线索。搜索综合摘要不会作为单个网页的逐字引文。
 - 成功终态总是携带 `run.completed.payload.retrieverResources = {"version":1,"items":[…]}`。Python 拼接本 Run 的 `message.delta`，按正文中 `[^kN]`、`[^wN]` 首次出现的顺序选取已登记快照，每个 `ref` 只保留最近一次公开的版本。句末角标只指向本轮出处，文末同名 Markdown 链接定义不能替换它；显式链接、代码示例和转义字符仍按 Markdown 解释。未知标记和未引用候选不入选。无引用时返回 `items:[]`，失败或取消时省略该字段。各能力的正文原样交付，文件仍通过 Artifact 事件交付。
-- Java 通过已有的 Run/messageId 关联，把整个对象与助手消息一起写入现有 `retrieverResources`。正常完成和断线补收使用同一保存逻辑。Runtime 的 `run_events` 在 Run 终态满 24 小时后清理，包括候选和完成事件。`runs` 保留会话状态索引，历史出处随 Java 消息长期保存。SDK transcript、工作区和 Artifact 沿用各自生命周期。
+- Runtime 在同一事务提交 Run 终态、待结算的引导回执和终态事件，再按序通知 SSE；提交失败则全部回滚，不发布终态。终态满 24 小时后清理本轮 `run_events`。`runs` 保留状态索引，SDK transcript、工作区和 Artifact 沿用各自生命周期。
+- Java 接入约定：按 Run/messageId 幂等地将最终正文、完整 `retrieverResources` 与成功状态一起保存，再发送成功 `message_end`。断线按已保存的消息进度续收，游标不能越过尚未保存的正文或终态。历史出处随消息长期保存。
+- Java 每 12 小时扫描待补收消息；用户打开历史会话时也触发该会话的补收。两种触发共用上述保存逻辑。回放过期后若仅能查到 Run 状态，不能据此补写 `items:[]`；只有实际收到的成功终态才能确认回答没有引用。
 - 引导状态以 `steering.accepted`、`steering.delivered`、`steering.applied`、`steering.rejected`、`steering.unknown` 事件公开，payload 仅含 messageId、状态、稳定错误码及可信显示名。引导正文不写入 RunStore 或公共事件；SDK 对话历史由 SDK 管理。事件协议仍为 `agent-events/v1`。
 - `queued` 覆盖同会话等待、附件准备和资源等待；分派后进入 `running`，发出 `run.started` 和 `phase.model_starting`。附件未准备完成不启动模型，无附件跳过文件阶段；进度属于当前文件，文件字节不经 SSE。
 - SDK 结束后可进入 saving_files，等待已登记上传收尾；SSE EOF 不代表成功。run.completed 表示 SDK 成功，不保证全部文件 ready，文件状态须分别消费。
