@@ -21,7 +21,22 @@ def git(*args, env=None, input=None):
     ).stdout
 
 
-def excluded(name):
+def template_guides(source, paths):
+    guides = set()
+    for name in paths:
+        path = PurePosixPath(name)
+        if not path.match("python/capability_packs/*/templates/*/template.json") or len(path.parts) != 6:
+            continue
+        assets = json.loads(git("show", f"{source}:{name}")).get("assets", {})
+        if assets.get("writing_guide") == "writing-guide.md":
+            guide = (path.parent / "writing-guide.md").as_posix()
+            if guide not in paths:
+                raise SystemExit(f"模板声明的写作指南未提交：{guide}")
+            guides.add(guide)
+    return guides
+
+
+def excluded(name, guides=()):
     path = PurePosixPath(name)
     if path.parts[0] in {".github", ".githooks"} or name.startswith("scripts/tests/"):
         return True  # 完整源码的 CI、钩子和文档测试不随运行代码交付。
@@ -36,6 +51,8 @@ def excluded(name):
         return True
     if path.name.lower() == "readme.md":
         return True
+    if name in guides:
+        return False
     return path.suffix.lower() in {".md", ".mdx", ".rst"} and not name.startswith(".claude/")
 
 
@@ -72,7 +89,8 @@ def main():
     if previous and previous["source"] == source:
         decisions = previous["reviews"]  # 相同源码重发，保留原核对结论。
     paths = git("ls-tree", "-r", "--name-only", "-z", source).decode().split("\0")
-    removed = [name for name in paths if name and excluded(name)]
+    guides = template_guides(source, paths)
+    removed = [name for name in paths if name and excluded(name, guides)]
     # A separate index leaves the source checkout and its staging area intact.
     with tempfile.TemporaryDirectory(prefix="codeup-publish-") as directory:
         env = {**os.environ, "GIT_INDEX_FILE": str(Path(directory) / "index")}
@@ -87,7 +105,7 @@ def main():
         git("update-index", "--add", "--cacheinfo", f"100644,{blob},{RECEIPT}", env=env)
         tree = git("write-tree", env=env).decode().strip()
     remaining = git("ls-tree", "-r", "--name-only", "-z", tree).decode().split("\0")
-    if any(excluded(name) for name in remaining if name and name != RECEIPT):
+    if not guides.issubset(remaining) or any(excluded(name, guides) for name in remaining if name and name != RECEIPT):
         raise SystemExit("Filtered snapshot validation failed.")
     if (tree == git("rev-parse", f"{parent}^{{tree}}").decode().strip()
             and git("show", "-s", "--format=%B", parent).decode("utf-8").strip() == message):
