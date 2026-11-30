@@ -1,7 +1,7 @@
 """将数据库记录装配为现有 Runtime 契约；没有第二套配置来源。"""
 import copy
 
-from runtime.config_fields import SETTING_SECTIONS, ConfigurationError
+from runtime.config_fields import SETTING_SECTIONS, ConfigurationError, knowledge_purpose_refs
 
 
 def setting_value(row):
@@ -93,9 +93,10 @@ def capability_manifest(row, model_name):
     runtime['model'] = model_name
     tools = [*config.get('toolRefs', []), *(item['ref'] for item in row['mcps'])]
     required_tools = list(config.get('requiredToolRefs', []))
-    if row['knowledge']:
+    bindings = config.pop('knowledgePurposes', [])
+    if bindings:
         tools.append('knowledge')
-        if any(item['required'] for item in row['knowledge']):
+        if any(item['required'] for item in bindings):
             required_tools.append('knowledge')
     config.update(ref=row['ref'], title=row['name'], description=row['description'],
         supportsAttachments=row['supports_attachments'],
@@ -110,16 +111,16 @@ def capability_manifest(row, model_name):
     return config
 
 def _knowledge_document(rows, capability, tenant_id):
-    purpose_refs = {item['ref'] for item in capability['knowledge']}
+    bindings = capability['config'].get('knowledgePurposes', [])
+    purpose_refs = [item['ref'] for item in bindings]
     connections = {ref: item for ref, item in rows['knowledge_connections'].items()
                    if item['tenant_id'] in {tenant_id, '*'} and item['enabled']}
     libraries = [item for item in rows['knowledge_libraries'].values()
                  if item['enabled'] and item['purpose_ref'] in purpose_refs
                  and item['connection_ref'] in connections]
-    libraries_by_purpose = {ref: [item for item in libraries if item['purpose_ref'] == ref]
-                            for ref in purpose_refs}
-    for binding in capability['knowledge']:
-        if binding['required'] and not libraries_by_purpose[binding['ref']]:
+    available = {item['purpose_ref'] for item in libraries}
+    for binding in bindings:
+        if binding['required'] and binding['ref'] not in available:
             raise ValueError('knowledge_purpose_unavailable')
     used_connections = {item['connection_ref'] for item in libraries}
     return {
@@ -317,16 +318,15 @@ def validate_configuration(rows):
                     not isinstance(name, str) or (name != '*' and not re.fullmatch(r'[A-Za-z0-9_.-]+', name))
                     for name in allowed_tools):
                 invalid('mcps', 'mcp_allowlist_invalid')
-        for binding in row['knowledge']:
-            if binding['ref'] not in rows['knowledge_purposes']:
-                invalid('knowledge', 'config_reference_missing')
         model = rows['models'].get(row['model_ref'])
         if model is None: invalid('model_ref', 'config_reference_missing')
         config = row['config']
         allowed = {'runtime', 'execution', 'attachments', 'toolRefs', 'requiredToolRefs', 'instructions',
-                   'instructionRefs', 'operationRefs', 'params', 'templates', 'data', 'auth'}
+                   'instructionRefs', 'operationRefs', 'params', 'templates', 'data', 'auth', 'knowledgePurposes'}
         if not isinstance(config, dict) or set(config) - allowed:
             invalid('config', 'capability_config_invalid')
+        if set(knowledge_purpose_refs(row['ref'], config)) - rows['knowledge_purposes'].keys():
+            invalid('config.knowledgePurposes', 'config_reference_missing')
         for group, keys in [
             ('data', {'contextTopics'}), ('attachments', {'max_files', 'max_bytes', 'allowed_extensions'}),
         ]:

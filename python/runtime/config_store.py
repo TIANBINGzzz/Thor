@@ -7,7 +7,8 @@ from cryptography.fernet import Fernet
 from sqlalchemy import (Boolean, Column, ForeignKey, Index, Integer, JSON, MetaData,
                         String, Table, Text, UniqueConstraint, URL, create_engine, select, literal, func, union_all)
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
-from runtime.config_fields import SETTING_SECTIONS, SETTING_SECRET_KEYS, ConfigurationError, ConfigurationNotFound
+from runtime.config_fields import (SETTING_SECTIONS, SETTING_SECRET_KEYS, ConfigurationError,
+                                   ConfigurationNotFound, knowledge_purpose_refs)
 
 metadata = MetaData()
 
@@ -128,14 +129,6 @@ for kind, resource in [('skills', 'skills'), ('databases', 'database_connections
         columns.append(Column('sort_order', Integer, nullable=False, comment='Skill 加载顺序；数值越小越靠前'))
     RELATIONS[kind] = Table('runtime_capability_' + {'skills':'skill','databases':'database','mcps':'mcp'}[kind],
                             metadata, *columns, comment='SDK 业务能力与' + label + '的关联')
-knowledge_relation = Table('runtime_capability_knowledge', metadata,
-    Column('capability_ref', String(96), ForeignKey('runtime_capability.ref', ondelete='RESTRICT'), primary_key=True,
-           comment='所属业务能力引用'),
-    Column('ref', String(96), ForeignKey('runtime_knowledge_purpose.ref', ondelete='RESTRICT'), primary_key=True,
-           comment='知识用途引用'),
-    Column('required', Boolean, nullable=False, comment='是否必须提供该用途知识库'))
-RELATIONS['knowledge'] = knowledge_relation
-Index('idx_runtime_capability_knowledge_purpose', knowledge_relation.c.ref)
 
 SECRET_FIELDS = {'model_connections': ('api_key',), 'database_connections': ('password',),
                  'knowledge_connections': ('credentials',),
@@ -213,20 +206,19 @@ class ConfigStore:
                 result[field] = None if public else value
         return result
 
-    def _statement_for(self, ref, service_refs, include_security, tenant_id, include_knowledge):
+    def _statement_for(self, ref, service_refs, purpose_refs, include_security, tenant_id, include_knowledge):
         owners = {kind: relation.c.capability_ref == ref for kind, relation in RELATIONS.items()}
         related = {kind: select(relation.c.ref).where(owners[kind]) for kind, relation in RELATIONS.items()}
         capability = TABLES['capabilities']
         model = TABLES['models']
         knowledge_connection = TABLES['knowledge_connections']
         knowledge_library = TABLES['knowledge_libraries']
-        knowledge_purpose_refs = related['knowledge']
         tenant_scope = knowledge_connection.c.tenant_id.in_((tenant_id, '*')) if include_knowledge else literal(False)
         knowledge_connection_refs = select(knowledge_connection.c.ref).where(
             knowledge_connection.c.enabled, tenant_scope)
         knowledge_library_refs = select(knowledge_library.c.ref).where(
             knowledge_library.c.enabled,
-            knowledge_library.c.purpose_ref.in_(knowledge_purpose_refs),
+            knowledge_library.c.purpose_ref.in_(purpose_refs),
             knowledge_library.c.connection_ref.in_(knowledge_connection_refs))
         selected_knowledge_connections = select(knowledge_library.c.connection_ref).where(
             knowledge_library.c.ref.in_(knowledge_library_refs))
@@ -239,7 +231,7 @@ class ConfigStore:
             'settings': TABLES['settings'].c.ref.in_(groups),
             'skills': TABLES['skills'].c.ref.in_(related['skills']),
             'database_connections': TABLES['database_connections'].c.ref.in_(related['databases']),
-            'knowledge_purposes': (TABLES['knowledge_purposes'].c.ref.in_(knowledge_purpose_refs)
+            'knowledge_purposes': (TABLES['knowledge_purposes'].c.ref.in_(purpose_refs)
                                    if include_knowledge else literal(False)),
             'knowledge_connections': knowledge_connection.c.ref.in_(selected_knowledge_connections),
             'knowledge_libraries': knowledge_library.c.ref.in_(knowledge_library_refs),
@@ -261,8 +253,8 @@ class ConfigStore:
             if row is None:
                 return result
             result['capabilities'][row['ref']] = dict(row)
-            statement = self._statement_for(ref, service_refs_for(row), include_security, tenant_id,
-                                            include_knowledge)
+            statement = self._statement_for(ref, service_refs_for(row), knowledge_purpose_refs(ref, row['config']),
+                                            include_security, tenant_id, include_knowledge)
         bindings = []
         for resource, record in connection.execute(statement):
             row = json.loads(record) if isinstance(record, str) else record
@@ -369,6 +361,15 @@ class ConfigStore:
                 document = DOCUMENT_FIELDS.get(resource)
                 if partial and document in value:
                     value[document] = merge_document(old[document], value[document])
+                if resource == 'capabilities' and 'config' in value:
+                    refs = knowledge_purpose_refs(ref, value['config'])
+                    if refs:
+                        # 与用途删除串行，防止旧外键移除后产生悬空的 JSON 引用。
+                        purposes = TABLES['knowledge_purposes'].c.ref
+                        existing = connection.scalars(select(purposes).where(purposes.in_(refs))
+                                                      .order_by(purposes).with_for_update(read=True))
+                        if set(existing) != set(refs):
+                            invalid('config.knowledgePurposes', 'config_reference_missing')
                 for field in SECRET_FIELDS.get(resource, ()):
                     if field not in value:
                         continue
@@ -396,8 +397,7 @@ class ConfigStore:
                     for kind, items in relations.items():
                         if not isinstance(items, list): invalid(kind, 'array_required')
                         relation = RELATIONS[kind]
-                        other = TABLES[{'skills':'skills','databases':'database_connections','mcps':'mcp_servers',
-                                        'knowledge':'knowledge_purposes'}[kind]]
+                        other = TABLES[{'skills':'skills','databases':'database_connections','mcps':'mcp_servers'}[kind]]
                         connection.execute(relation.delete().where(relation.c.capability_ref == ref))
                         for item in items:
                             if not isinstance(item, dict) or set(item) != set(relation.c.keys()) - {'capability_ref'}:
@@ -423,8 +423,7 @@ class ConfigStore:
                 source, field = (TABLES['models'], 'connection_ref') if resource == 'model_connections' else (TABLES['capabilities'], 'model_ref')
                 referenced = connection.execute(select(source.c.ref).where(source.c[field] == ref)).first()
                 if referenced: raise ValueError('config_in_use')
-            for kind, name in [('skills','skills'),('databases','database_connections'),('mcps','mcp_servers'),
-                               ('knowledge','knowledge_purposes')]:
+            for kind, name in [('skills','skills'),('databases','database_connections'),('mcps','mcp_servers')]:
                 relation = RELATIONS[kind]
                 if resource == name and connection.execute(select(relation.c.ref).where(relation.c.ref == ref)).first():
                     raise ValueError('config_in_use')
@@ -434,8 +433,12 @@ class ConfigStore:
                     select(TABLES['knowledge_libraries'].c.ref).where(
                         TABLES['knowledge_libraries'].c.connection_ref == ref)).first():
                 raise ValueError('config_in_use')
-            if resource == 'knowledge_purposes' and connection.execute(
-                    select(TABLES['knowledge_libraries'].c.ref).where(
-                        TABLES['knowledge_libraries'].c.purpose_ref == ref)).first():
-                raise ValueError('config_in_use')
+            if resource == 'knowledge_purposes':
+                connection.execute(select(table.c.ref).where(table.c.ref == ref).with_for_update()).first()
+                libraries = TABLES['knowledge_libraries']
+                if connection.execute(select(libraries.c.ref).where(libraries.c.purpose_ref == ref)).first():
+                    raise ValueError('config_in_use')
+                for config in connection.scalars(select(TABLES['capabilities'].c.config)):
+                    if any(item['ref'] == ref for item in config.get('knowledgePurposes', [])):
+                        raise ValueError('config_in_use')
             connection.execute(table.delete().where(table.c.ref == ref))

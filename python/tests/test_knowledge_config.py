@@ -34,7 +34,7 @@ def add_knowledge_rows(rows):
             ('teaching-a','A 校教学资料','school-a','teaching','kb-teaching-a'),
         )
     }
-    rows['capabilities']['conversation']['knowledge'] = [
+    rows['capabilities']['conversation']['config']['knowledgePurposes'] = [
         {'ref':'policy','required':True}, {'ref':'teaching','required':False}]
     return rows
 
@@ -52,6 +52,15 @@ class KnowledgeConfigurationTests(unittest.TestCase):
         self.assertEqual(knowledge['connections']['school-a']['credentials']['api_key'], 'private-a')
         self.assertNotIn('private-b', str(knowledge))
         self.assertIn('knowledge', entry['capability']['toolRefs'])
+        self.assertIn('knowledge', entry['capability']['requiredToolRefs'])
+
+    def test_absent_optional_purpose_does_not_block_the_run(self):
+        rows = add_knowledge_rows(configuration_rows())
+        rows['capabilities']['conversation']['config']['knowledgePurposes'] = [
+            {'ref':'teaching','required':False}]
+        entry = execution_entry('conversation', rows=rows, tenant_id='school-b')
+        self.assertEqual(entry['_configuration']['knowledge']['libraries'], [])
+        self.assertNotIn('knowledge', entry['capability']['requiredToolRefs'])
 
     def test_required_purpose_without_a_tenant_library_fails_before_worker_assembly(self):
         rows = add_knowledge_rows(configuration_rows())

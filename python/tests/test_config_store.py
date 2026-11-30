@@ -29,7 +29,7 @@ class ConfigStoreTests(unittest.TestCase):
         self.assertIn('runtime_knowledge_connection', names)
         self.assertIn('runtime_knowledge_purpose', names)
         self.assertIn('runtime_knowledge_library', names)
-        self.assertIn('runtime_capability_knowledge', names)
+        self.assertNotIn('runtime_capability_knowledge', names)
 
     def test_new_read_sees_saved_prompt_and_previous_read_is_unchanged(self):
         before = self.store.load()
@@ -93,9 +93,10 @@ class ConfigStoreTests(unittest.TestCase):
                 ('lib-a','school-a','kb-a'), ('lib-b','school-b','kb-b'), ('lib-shared','shared','kb-shared')):
             self.store.save('knowledge_libraries', ref, {'name':ref,'connection_ref':connection_ref,
                 'purpose_ref':'policy','external_id':external_id,'config':{},'enabled':True})
-        capability = self.store.get('capabilities','conversation')
-        capability['knowledge'] = [{'ref':'policy','required':True}]
-        self.store.save('capabilities','conversation',capability)
+        saved = self.store.save('capabilities', 'conversation',
+            {'config': {'knowledgePurposes': [{'ref':'policy','required':True}]}}, partial=True)
+        self.assertNotIn('knowledge', saved)
+        self.assertEqual(saved['config']['knowledgePurposes'], [{'ref':'policy','required':True}])
 
         loaded = self.store.load('conversation', tenant_id='school-a')
         self.assertEqual(set(loaded['knowledge_connections']), {'school-a','shared'})
@@ -108,6 +109,32 @@ class ConfigStoreTests(unittest.TestCase):
             stored = connection.execute(select(TABLES['knowledge_connections'])).mappings().all()
         self.assertNotIn('private-a', str([dict(row) for row in stored]))
         self.assertIsNone(self.store.get('knowledge_connections','school-a')['credentials'])
+        self.store.save('capabilities','conversation',{'config':{'knowledgePurposes':[]}}, partial=True)
+        cleared = self.store.load('conversation', tenant_id='school-a')
+        self.assertEqual(cleared['knowledge_connections'], {})
+        self.assertEqual(cleared['knowledge_libraries'], {})
+
+    def test_binding_without_a_library_still_prevents_deleting_the_purpose(self):
+        self.store.save('knowledge_purposes','guide',{'name':'使用指引','description':'手册'})
+        self.store.save('capabilities','conversation',{'enabled':False,
+            'config':{'knowledgePurposes':[{'ref':'guide','required':False}]}},partial=True)
+        with self.assertRaisesRegex(ValueError,'config_in_use'):
+            self.store.delete('knowledge_purposes','guide')
+        self.store.save('capabilities','conversation',{'config':{'knowledgePurposes':[]}},partial=True)
+        self.store.delete('knowledge_purposes','guide')
+        self.assertEqual(self.store.list('knowledge_purposes'), [])
+
+    def test_invalid_purpose_bindings_roll_back_the_whole_capability_patch(self):
+        from runtime.config_fields import ConfigurationError
+        self.store.save('knowledge_purposes','guide',{'name':'指引','description':'手册'})
+        valid = {'ref':'guide','required':False}
+        for bindings in ('guide', [valid, valid], [{'ref':'missing','required':True}],
+                         [{'ref':'guide','required':'false'}], [{'ref':'guide'}]):
+            with self.subTest(bindings=bindings), self.assertRaises(ConfigurationError) as caught:
+                self.store.save('capabilities','conversation',{'prompt':'不应保存',
+                    'config':{'knowledgePurposes':bindings}},partial=True)
+            self.assertEqual(caught.exception.detail['field'], 'config.knowledgePurposes')
+            self.assertEqual(self.store.get('capabilities','conversation')['prompt'], '旧规则')
 
 class ConfigurationBindingTests(unittest.TestCase):
     def test_next_turn_removes_deleted_skill_resources_and_unselected_skills(self):

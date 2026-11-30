@@ -53,19 +53,15 @@
 
 ### 关系约束与索引
 
-- `runtime_knowledge_library.connection_ref`、`purpose_ref` 和 `runtime_capability_knowledge` 两端外键均使用 `ON DELETE RESTRICT`；先停用再清理引用，避免删除配置时静默丢失授权关系。
-- 索引：连接表 `(tenant_id, enabled)`；库表 `(connection_ref, purpose_ref, enabled)`；能力关联表按 `purpose_ref` 反向索引。四表不保留秘密明文，管理端仍通过现有配置管理鉴权读写。
-- `enabled=false` 表示停用，停用连接会使其下库都不可解析；停用库或能力关联只影响对应范围。Runtime 配置库不承载 WeKnora 开通任务；Java 平台复用现有任务与对账机制，若当前没有则增加 Java 侧任务记录。管理端不新增配置版本或独立审计表。
+- 库的 `connection_ref` 和 `purpose_ref` 外键均为 `ON DELETE RESTRICT`。能力写入时在事务内校验用途；即使库为空或能力已停用，能力配置仍引用的用途也不能删除。
+- 索引：连接表 `(tenant_id, enabled)`；库表 `(connection_ref, purpose_ref, enabled)`。秘密加密保存，管理端通过现有配置管理鉴权读写。
+- `enabled=false` 停用库或连接；停用连接会使其下所有库不可解析。WeKnora 开通任务与对账由 Java 平台负责。
 
-### `runtime_capability_knowledge`：能力与用途的关联
+### 能力的知识用途
 
-| 列 | 类型 | 说明与原因 |
-| --- | --- | --- |
-| `capability_ref` | FK → capability，PK | 所属能力 |
-| `ref` | FK → purpose，PK | 用途引用，命名与其他 `runtime_capability_*` 关联表一致 |
-| `required` | Boolean | `true` 时本校没有该用途的可用库则 Run 直接失败；`false` 时缺库只是少一类来源 |
+在 `runtime_capability.config` 中保存 `"knowledgePurposes": [{"ref": "product-guide", "required": true}]`。省略或空数组表示不绑定任何用途。每项的 `ref` 须指向已登记用途且不可重复；`required` 必须是布尔值。本校没有可用库时，必需要求在模型调用前报错 `knowledge_purpose_unavailable`，可选用途则不提供该类来源。只在可信配置管理接口编辑，普通 Run 请求不能覆盖学校、用途或库。
 
-### 不进这四张表的内容
+### 不进 Runtime 配置库的内容
 
 - WeKnora 开通账号的 JWT：它是所有学校空间的 Owner，只放 Java 开通服务的私有配置。Runtime 库只存只读凭据，整库泄露也写不进、删不掉任何学校的文档。
 - `ingest` Key：写入文档由 Java 管理端负责。
@@ -74,7 +70,7 @@
 ## 每 Run 解析
 
 1. 使用 Python 已验签的 Run JWT `tenant` 选择学校。Java 从已认证学校上下文签入该值。WeKnora 只接收登记的机器 Key 和空间号。
-2. 读取能力关联的用途。
+2. 从本轮读取的能力配置取出 `knowledgePurposes`。
 3. 选出可用库：库启用、连接启用、连接的 `tenant_id` 是本校或 `*`，且库的用途在第 2 步结果中。
 4. 有 `required=true` 的用途没有可用库时，Run 在调用模型前失败。
 5. 连接决定服务地址、空间和凭据；WeKnora 首期对每个已选库调用一次 `POST /api/v1/knowledge-bases/{kb_id}/hybrid-search`。该接口每条检索结果对应一个分块；父分块和邻近分块若被返回，也是独立结果。WeKnora 的多库参数有相同 embedding model 前提，首期不依赖该前提批量检索。每库最多返回 `max_results` 条，结果按库分组给模型，不跨库或跨连接按分数统一排序。
@@ -115,4 +111,4 @@ Runtime 的 SQLite 只通过 `run_events` 保留公开出处供断线重放，�
 
 ## 规模参考（200 所学校）
 
-约 201 个连接、800 个库、十几条用途、几十条能力关联；WeKnora 侧 Key 约 400 把（每空间一读一写）。WeKnora 默认每空间存储配额 10 GiB，全部用满约 2 TiB，建议开通时下调默认配额。检索接口没有全局限流，压力须由每 Run 预算控制。
+约 201 个连接、800 个库、十几条用途；各能力在自身配置中声明用途。WeKnora 侧 Key 约 400 把（每空间一读一写）。WeKnora 默认每空间存储配额 10 GiB，全部用满约 2 TiB，建议开通时下调默认配额。检索接口没有全局限流，压力须由每 Run 预算控制。

@@ -10,17 +10,17 @@ flowchart LR
   capability --> cs[runtime_capability_skill] --> skill[runtime_skill]
   capability --> cd[runtime_capability_database] --> db[runtime_database_connection]
   capability --> cm[runtime_capability_mcp] --> mcp[runtime_mcp_server]
-  capability --> ck[runtime_capability_knowledge] --> purpose[runtime_knowledge_purpose]
+  capability -. config.knowledgePurposes .-> purpose[runtime_knowledge_purpose]
   purpose --> library[runtime_knowledge_library] --> kbconnection[runtime_knowledge_connection]
   setting[runtime_setting] --> run[逐 Run 配置装配]
   capability --> run
 ```
 
-共十四张表，以稳定 ref 引用。能力保留 `ref/name/description/enabled/supports_attachments/prompt/model_ref/config` 八列，和关联在同一事务保存。能力关联知识用途，不直接绑定供应商库；运行时按租户解析私有库与共享库。MCP `allowed_tools` 明确列出允许的操作，空列表不授权操作，`*` 表示该 MCP 的全部操作。
+共十三张表，以稳定 ref 引用。能力保留 `ref/name/description/enabled/supports_attachments/prompt/model_ref/config` 八列，和关联在同一事务保存。能力在配置中声明[知识用途](knowledge-base-connections.md#能力的知识用途)，运行时按租户解析私有库与共享库。MCP `allowed_tools` 明确列出允许的操作，空列表不授权操作，`*` 表示该 MCP 的全部操作。
 
 ## 管理入口
 
-`/internal/config/v1/{resource}` 支持 GET 列表；`/{resource}/{ref}` 支持 GET、PUT 完整保存、PATCH 局部保存、DELETE。资源为 capabilities、skills、models、model_connections、database_connections、mcp_servers、knowledge_connections、knowledge_purposes、knowledge_libraries、settings。GET 单条能力包含 skills/databases/mcps/knowledge。PATCH 省略字段保留原值；`config` 和 setting 的 `value` 递归合并对象、替换数组，`[]` 清空列表，文档内部的 `null` 删除可选键。显式传入关联数组也替换该组。ref 不可修改，PATCH 不创建记录。引用中的连接、基础设置和 conversation 不可删除。新 Skill 只接受文本资源。
+`/internal/config/v1/{resource}` 支持 GET 列表；`/{resource}/{ref}` 支持 GET、PUT 完整保存、PATCH 局部保存、DELETE。资源为 capabilities、skills、models、model_connections、database_connections、mcp_servers、knowledge_connections、knowledge_purposes、knowledge_libraries、settings。单条能力的顶层关联是 skills/databases/mcps；知识用途在 config.knowledgePurposes 中读写。PATCH 省略字段保留原值；`config` 和 setting 的 `value` 递归合并对象、替换数组，`[]` 清空列表，文档内部的 `null` 删除可选键。显式传入关联数组也替换该组。ref 不可修改，PATCH 不创建记录。引用中的连接、基础设置和 conversation 不可删除。新 Skill 只接受文本资源。
 
 管理 JWT 使用 `settings/security` 的 `secrets.configurationJwtSecret`，HS256，aud=ccsdk-config，scope=configuration.manage，iss 与 `value.runtimeJwtIssuer` 一致，包含 sub/iat/exp，最长 300 秒。拒绝浏览器 Origin，第三方可信后端负责签发和授权。管理读取脱敏，`configured_secrets` 表示是否配置；PUT/PATCH 的秘密字段传 null 保留原值。
 
