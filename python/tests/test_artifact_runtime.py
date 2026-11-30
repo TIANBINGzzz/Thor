@@ -105,6 +105,7 @@ class ArtifactRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     events = store.events_after('run_01')
                     types = [e['type'] for e in events]
                     self.assertEqual(types[-2:], ['artifact.ready', 'run.completed'])
+                    self.assertEqual(events[-1]['payload']['retrieverResources'], {'version': 1, 'items': []})
                     self.assertIn({'name': 'saving_files', 'displayName': '正在保存文件'},
                                   [e['payload'] for e in events if e['type'] == 'phase'])
                     self.assertEqual(store.get_run('run_01')['status'], 'succeeded')

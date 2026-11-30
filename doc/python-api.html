@@ -561,7 +561,7 @@ data: {"protocolVersion":"agent-events/v1","runId":"run_01","sequence":4,"eventI
     ]
   }
 }</pre></div>
-<p>Java 只需从 <code>run.completed.payload.retrieverResources</code> 读取下方这种 JSON 对象，与助手消息一起保存。Python 已按普通 Markdown 正文中首次出现的 <code>[^kN]</code>、<code>[^wN]</code> 选取并排列快照。没有引用时 <code>items</code> 为空数组，失败或取消时省略该对象。断线补收同一终态可得到同一对象。候选和终态事件在 Run 终态后保留 24 小时，历史出处跟随消息保存。前端按 <code>kind</code> 选择展示方式，并按文本渲染标题和摘录。</p>
+<p>Java 从 <code>run.completed.payload.retrieverResources</code> 读取下方的 JSON 对象，原样随助手消息保存。Python 已按正文中 <code>[^kN]</code>、<code>[^wN]</code> 首次引用的顺序选取快照。同名 Markdown 链接定义不能替换本轮登记的出处。没有引用时 <code>items</code> 为空数组，失败或取消时省略该对象；普通回答、图表正文和文件交付格式不变。只补收成功终态也能得到完整快照。候选和终态事件在 Run 终态后保留 24 小时，历史出处跟随消息保存。前端按 <code>items</code> 顺序编号、按 <code>kind</code> 展示，标题和摘录按文本渲染。</p>
 <div class="code-wrap"><div class="code-label">成功终态 · payload.retrieverResources（正文只引用一个网页）</div><button class="copy" type="button">复制</button><pre>{
   "version": 1,
   "items": [{"ref": "w1", "kind": "web", "title": "RFC 6585", "url": "https://www.rfc-editor.org/rfc/rfc6585"}]

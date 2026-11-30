@@ -3,7 +3,7 @@
 import re
 
 from markdown_it import MarkdownIt
-from markdown_it.rules_inline import StateInline
+from markdown_it.rules_inline import StateInline, link
 
 from runtime.run_store import RunStore
 
@@ -18,14 +18,19 @@ def _citation(state: StateInline, silent: bool) -> bool:
     match = _MARKER.match(state.src, state.pos, state.posMax)
     if not match:
         return False
+    end = match.end()
+    # 同名链接定义不能吞掉正文角标。显式 Markdown 链接仍归 link，连写的角标分别解析。
+    if (end < state.posMax and state.src[end] in '(['
+            and not _MARKER.match(state.src, end, state.posMax) and link(state, silent)):
+        return True
     if not silent:
         state.push('source_ref', '', 0).content = match[1]
-    state.pos = match.end()
+    state.pos = end
     return True
 
 
 _MARKDOWN = MarkdownIt('commonmark').enable('table')
-_MARKDOWN.inline.ruler.after('link', 'source_ref', _citation)
+_MARKDOWN.inline.ruler.before('link', 'source_ref', _citation)
 
 
 def _prose_refs(markdown: str):

@@ -914,6 +914,36 @@ class RuntimeHTTPTests(unittest.TestCase):
         self.assertEqual(download.content, b"result")
         self.assertNotIn(self.temp.name, str(download.headers))
 
+    def test_terminal_sse_keeps_citations_when_markdown_defines_the_same_labels(self):
+        self.seed()
+        pages = [{'ref': f'w{n}', 'kind': 'web', 'title': f'公告 {n}', 'url': f'https://example.org/news/{n}'}
+                 for n in range(1, 5)]
+        chunks = ('结论。[^w', '1][^w4]\n\n普通链接：[^w2](https://example.org/other)、[公告][^w2]、[^w2][guide]。\n\n',
+                  '[^w1]: https://example.org/written-one\n[^w4]: https://example.org/written-four\n'
+                  '[^w2]: https://example.org/other\n[^w3]: https://example.org/unused\n'
+                  '[guide]: https://example.org/guide\n')
+
+        async def finish():
+            await server._handle_agent_event('run-test', {'type': 'web.sources', 'payload': {'items': pages}})
+            for chunk in chunks:
+                await server._handle_agent_event('run-test', {'type': 'text', 'text': chunk})
+            await server._handle_agent_event('run-test', {'type': 'result', 'ok': True})
+            await server._finish_run('run-test', server.pending_terminals.pop('run-test'))
+
+        def read_events(after=0):
+            response = self.client.get('/internal/v1/runs/run-test/events', params={'afterSequence': after},
+                                       headers=self.headers())
+            self.assertEqual(response.status_code, 200)
+            return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith('data: ')]
+
+        asyncio.run(finish())
+        events = read_events()
+        self.assertEqual([e['payload']['textDelta'] for e in events if e['type'] == 'message.delta'], list(chunks))
+        terminal = events[-1]
+        self.assertEqual(terminal['type'], 'run.completed')
+        self.assertEqual(terminal['payload']['retrieverResources'], {'version': 1, 'items': [pages[0], pages[3]]})
+        self.assertEqual(read_events(terminal['sequence'] - 1), [terminal])
+
     def test_artifacts_hide_internal_publication_metadata(self):
         self.seed('succeeded')
         item = self.seed_artifact()
