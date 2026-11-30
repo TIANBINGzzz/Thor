@@ -93,7 +93,7 @@ Content-Type: application/json</pre></div>
 <tr><td>capabilityRef</td><td>string / null</td><td>否</td><td>普通会话省略或null，内部使用conversation，JWT仍须绑定conversation；能力按本轮请求执行，空字符串拒绝。同身份、同businessSessionId切换能力时由Python续接SDK历史，Java无需生成摘要；Python不改写前端选择。</td></tr>
 <tr><td>domainName</td><td>string</td><td>是</td><td>Java 从当前已认证学校上下文解析并写入 Run 正文；Run JWT 不携带或绑定此字段。Python 将其保存在 Run 元数据中，仅作为文件服务 domain-name 路由头用于附件下载、成果上传及重试；baseUrl、remoteUrl 和下载路径仍由可信部署配置决定。</td></tr>
 <tr><td>input.text</td><td>string</td><td>条件必填</td><td>最长 1,000,000 字符；文字、附件、payload 至少一个非空；input 对象仍必填，可以为 {}。</td></tr>
-<tr><td>payload</td><td>object</td><td>否</td><td>省略等同于 {}；当前仅 document-writing 选择预制模板时传 templateKey，不得自行添加字段。参与幂等比较，详见<a href="#business-payload">业务 payload 规范</a>。</td></tr>
+<tr><td>payload</td><td>object</td><td>否</td><td>省略等同于 {}；只传能力约定的业务参数，例如撰写的 templateKey。参与幂等比较，详见<a href="#business-payload">业务 payload 规范</a>。</td></tr>
 <tr><td>input.attachmentRefs</td><td>object[]</td><td>条件必填</td><td>最多 64 项；每项使用 <code>fileId</code> 和 <code>purpose</code>，用途只能是 <code>input</code> 或 <code>reference</code>。</td></tr>
 <tr><td>credentials.platformBearer</td><td>string</td><td>按能力/工具声明</td><td>Java按需透传当前已认证业务Token。auth.required=true时必填；双高数据库访问须从本轮业务JWT解析tenantId，来源access.tenantIds限定数据范围，缺失或非法则本轮数据访问失败。不写入Prompt、事件、日志或Run存储。</td></tr>
 </tbody></table>
@@ -109,7 +109,7 @@ Content-Type: application/json</pre></div>
 <div class="note">创建、查询和取消共用精简 Run 响应：<code>runId</code>、<code>status</code>、<code>lastSequence</code>，失败时可带 <code>error</code>。身份、业务关联和 SDK 执行信息仅在 Python 内部保存。</div></section>
 
 <section id="business-payload"><h2>业务 payload 规范</h2>
-<p><code>payload</code> 用于传递<strong>当前能力已明确约定的参数</strong>，不是任意业务数据的扩展容器。当前唯一约定字段是 <code>document-writing</code> 的 <code>templateKey</code>，用于选择 Python 已登记的预制模板；其他场景省略 payload 或传 <code>{}</code>。</p>
+<p><code>payload</code> 只传能力约定的参数。例如 <code>document-writing</code> 的 <code>templateKey</code> 选择已登记的预制模板；不需额外参数时省略 payload 或传 <code>{}</code>。能力管理端可配置 <code>inputSchema</code> 进一步约束输入；普通 Run 不能传 Schema。</p>
 <p>接入方不得自行新增键名或猜测字段用途。标题、年份、统计范围、写作要求等写入 <code>input.text</code>，文件使用 <code>input.attachmentRefs</code>。后续增加字段须先明确能力、类型、允许值、处理逻辑并更新接口约定。SSE 事件中同名的 <code>payload</code> 是另一套事件数据结构，见<a href="#events">SSE 事件</a>。</p>
 <h3>哪些内容放在哪里</h3>
 <table><thead><tr><th>内容</th><th>请求位置</th><th>示例与处理</th></tr></thead><tbody>
@@ -122,7 +122,7 @@ Content-Type: application/json</pre></div>
 <h3>通用格式与限制</h3>
 <table><thead><tr><th>项目</th><th>现行约束</th></tr></thead><tbody>
 <tr><td>顶层类型</td><td>必须是 JSON 对象。允许省略或传 <code>{}</code>；直接传 <code>null</code>、数组、字符串、数字或布尔值会返回 400。</td></tr>
-<tr><td>字段与值</td><td>当前仅允许按下表使用 templateKey，值为已登记且启用的模板标识字符串。不要传自定义键名、嵌套对象、数组或其他类型作为能力参数。</td></tr>
+<tr><td>字段与值</td><td>按所选能力的业务约定传参。预制撰写模板使用已登记且启用的 templateKey。配置 inputSchema 时，还需满足其中对 payload 字段、嵌套结构及取值的限制。</td></tr>
 <tr><td>大小</td><td>Python 重新序列化后的 UTF-8 JSON 不超过 65,536 字节（64 KiB），包含键名、标点等开销；不是字符数，也不是只计算字段值。中文通常占多个字节，建议留出余量。</td></tr>
 <tr><td>层级</td><td>根 payload 记为第 0 层，每进入一个对象字段值或数组元素增加 1 层；检查到的任意值深度不得超过 16。</td></tr>
 <tr><td>非空请求</td><td>input 对象始终必填；去除首尾空白后的 input.text、非空 attachmentRefs、非空 payload 至少满足一项。仅传 payload 时也要提供 <code>"input": {}</code>。</td></tr>
@@ -201,12 +201,13 @@ Content-Type: application/json</pre></div>
 <p>任意层级（包括数组内对象）均拒绝以下键名，比较时忽略大小写、下划线和连字符。例如 <code>apiKey</code>、<code>API_KEY</code>、<code>api-key</code> 都会被拒绝：</p>
 <div class="code-wrap"><div class="code-label">禁止作为 payload 对象键名的字段</div><button class="copy" type="button">复制</button><pre>credentials, platformBearer, authorization, token, apiKey, secret,
 tenantId, userId, workflowRef, skill, skills, agent, agents,
-model, tools, mcp, mcpServers, mcps, cwd, workspace, permissions</pre></div>
+model, tools, mcp, mcpServers, mcps, cwd, workspace, permissions, inputSchema, outputSchema</pre></div>
 <p>这是字段名检查，不是秘密识别或内容脱敏。将密码换个键名、放进字符串或 Base64 并不会变安全。payload 会被模型读取并可能出现在回答或运行记录中；不得放密码、Token、个人敏感身份信息、连接凭据、文件字节或执行配置。业务凭据走 <code>credentials.platformBearer</code>，模型和数据库配置由部署侧维护。</p>
 <h3>返回、重试与失败处理</h3>
-<p>payload 没有独立返回接口。创建成功仍返回 Run 状态及 eventsUrl，查询 Run 和会话执行列表不会原样回传请求 payload；模型生成结果通过 SSE 或 Artifact 获取，不承诺与输入字段一一对应。</p>
+<p>创建成功返回 Run 状态及 eventsUrl；查询 Run 和会话执行列表不会原样回传请求 payload。普通回答通过 SSE 或 Artifact 获取；能力配置了 <code>outputSchema</code> 时，成功后<a href="#query">查询单个 Run</a>取得验收后的 JSON。</p>
 <table class="error-table"><thead><tr><th>阶段 / 结果</th><th>含义与处理</th></tr></thead><tbody>
 <tr><td>400：请求格式错误</td><td>payload 顶层类型错误、保留字段、非 JSON 值、超出大小或深度限制等，会在创建时拒绝。通常返回 text/plain 错误信息；修改输入后再提交。</td></tr>
+<tr><td>400：input_schema_invalid</td><td>新请求不满足本能力的输入契约，返回 JSON，例如 <code>{"detail":{"code":"input_schema_invalid","path":"/input/attachmentRefs","rule":"minItems"}}</code>。路径是 JSON Pointer（空串表示根），不含原值。未创建 Run，也不会下载文件或调用模型。</td></tr>
 <tr><td>409：幂等冲突</td><td>同一 runId 已登记后，修改合法 payload 或其他参与幂等比较的业务字段会冲突。改变业务输入应使用新 runId。</td></tr>
 <tr><td>202 / 200：请求已接收</td><td>首次创建通常返回 202，相同请求重试返回 200。重试保留原业务字段，并以新 jti 签发 JWT；payload 省略与 {} 等价，null 不等价且非法。</td></tr>
 <tr><td>后续 run.failed</td><td>模板资源与能力绑定等检查发生在异步执行准备中；可能先返回 202，再通过 SSE 报告 run.failed，查询状态为 failed。不能将 202 当作模板已通过或文档已生成。</td></tr>
@@ -405,7 +406,12 @@ xychart-beta
 <tr><td>status</td><td>当前 Run 状态；创建成功仅代表已接收，不代表模型执行完成。</td></tr>
 <tr><td>lastSequence</td><td>Run 当前已持久化的最大事件序号；0 表示尚无事件。它用于了解事件进度，不是 SDK resume 标识。续传应使用 Java 已成功处理的事件序号，不能直接用查询所得值跳过未消费事件。</td></tr>
 <tr><td>error</td><td>可选；Run 失败时保存的稳定错误码。</td></tr>
-</tbody></table></section>
+<tr><td>result</td><td>仅在此 GET 中返回，条件是该 Run 冻结了 outputSchema 且成功。按 Schema 返回原生 JSON 类型：合法的 null 也会带 result 字段。其余情况省略。结果随 Run 记录保留，SSE 回放过期后仍可读取；文件另查 Artifact。</td></tr>
+</tbody></table>
+<div class="code-wrap"><div class="code-label">Response 200 · 撰写测试的结构化结果，对应下方配置示例</div><button class="copy" type="button">复制</button><pre>{
+  "run": {"runId":"writing-schema","status":"succeeded","lastSequence":24,
+          "result":{"summary":"本次实训包括平台演示和课件练习，共有24名教师参加。","files":["agenda.txt","attendance.txt"]}}
+}</pre></div></section>
 
 <section id="steering"><h2>运行中消息引导</h2>
 <p>引导仅使用下面的 POST 接口提交，沿用原 <code>runId</code> 和已连接的 SSE，以新的 <code>messageId</code> 标识补充要求。默认不打断当前工具调用，待工具结束后由 SDK 在会话消息边界处理补充。要停止当前执行，调用<a href="#cancel">cancel</a>。</p>
@@ -437,7 +443,7 @@ Content-Type: application/json</pre></div>
 <tr><td>rejected</td><td>补充文本未发送，例如 Run 已离开活动状态。</td></tr>
 <tr><td>unknown</td><td>无法确认 SDK 是否纳入，不换新 messageId 自动重发。同 ID 的幂等重试只返回回执。活动 Run 中迟到的 UUID 确认可通过原 SSE 更新为 applied；重连补放不保证消除不确定性。</td></tr>
 </tbody></table>
-<p>状态变化通过原 <code>/internal/v1/runs/{runId}/events</code> SSE 推送，事件类型为 <code>steering.accepted</code>、<code>steering.delivered</code>、<code>steering.applied</code>、<code>steering.rejected</code>、<code>steering.unknown</code>，协议仍为 <code>agent-events/v1</code>。Java 按原流转发，前端按 payload.messageId 关联补充消息；payload 仅含 messageId、状态、稳定错误码及显示名称，不含正文。回答和最终结果继续走同一流，无需另建订阅或轮询回执。</p>
+<p>状态变化通过原 <code>/internal/v1/runs/{runId}/events</code> SSE 推送，事件类型为 <code>steering.accepted</code>、<code>steering.delivered</code>、<code>steering.applied</code>、<code>steering.rejected</code>、<code>steering.unknown</code>，协议仍为 <code>agent-events/v1</code>。Java 按原流转发，前端按 payload.messageId 关联补充消息；payload 仅含 messageId、状态、稳定错误码及显示名称，不含正文。普通回答与执行终态都在原流，结构化结果通过原 Run 的 GET 读取。</p>
 <p>断线后按最后已处理的序号，使用 <code>afterSequence</code> 或 <code>Last-Event-ID</code> <a href="#events">重连原 SSE</a>，同时补取回答及引导回执；Run 结束后也可补放已保存事件。不提供独立引导回执 GET 接口。</p></section>
 
 <section id="session-runs"><h2>按业务会话查询执行记录</h2>
@@ -623,7 +629,7 @@ data: {"protocolVersion":"agent-events/v1","runId":"run_01","sequence":4,"eventI
 <tr><td><code>artifact.ready</code><br>文件服务确认已保存</td><td><code>status: "ready"</code>；新增 <code>fileId</code>，它是文件服务分配的 ID，不是下载网址。</td><td>Java 将 fileId 关联到本条消息并提供有权限检查的下载入口后，卡片才启用“下载”。</td></tr>
 <tr><td><code>artifact.failed</code><br>文件最终上传失败</td><td><code>status: "failed"</code>；<code>error</code> 是原因代码。已完成内部重试，或遇到不能重试的问题。</td><td>Java 接收最终失败记录，不需要再请求 Python 重传。其他文件和 Run 分别报告自己的结果。</td></tr>
 <tr><td><code>artifact.unknown</code><br>无法确认文件是否上传成功</td><td><code>status: "unknown"</code>；<code>error</code> 是原因代码。例如请求超时，但文件服务可能已经收到了文件。</td><td>显示“上传结果待确认”。不启用远端下载，也不要自动重传，以免重复保存文件。</td></tr>
-<tr><td><code>run.completed</code><br>本次模型执行成功结束</td><td>包含 <code>displayName</code> 和 <code>retrieverResources</code>，可能包含 <code>inputTokens</code>、<code>outputTokens</code> 和 <code>turns</code>。</td><td>正常完成和断线补收均将出处对象与助手消息一起保存。文件卡片沿用各自状态。</td></tr>
+<tr><td><code>run.completed</code><br>本次执行成功结束</td><td>包含 <code>displayName</code> 和 <code>retrieverResources</code>，可能包含用量。配置 outputSchema 时不推送候选正文，出处 items 为空，终态事件也不含 result。</td><td>普通回答保存出处；结构化回答收到终态后查询单 Run 的 result。文件卡片沿用各自状态。</td></tr>
 <tr><td><code>run.failed</code><br>本次执行失败并结束</td><td><code>code</code> 是稳定失败原因代码；<code>message</code> 是 Runtime 按原因生成的安全中文提示，也可能带用量统计。</td><td>停止回答加载状态，直接展示 message，不拼接内部 code。可以保留已收到的文字和文件，不能当作一次完整成功的回答。</td></tr>
 <tr><td><code>run.cancelled</code><br>本次执行已取消并结束</td><td><code>displayName</code> 默认“已停止”，没有其他业务字段。</td><td>停止加载，非空时显示名称，保留之前收到的文字和文件。该事件不表示删除文件。</td></tr>
 </tbody></table>
@@ -931,6 +937,13 @@ Accept: application/octet-stream</pre></div>
 <section id="observation"><h2>独立观测采集</h2><p>由 MySQL <code>settings/runtime 的 value.observability.enabled</code>（重启生效）启用；启动 YAML diagnostics.disable-observability=true 可紧急停采。GET /internal/observability/v1/* 使用 MySQL <code>settings/security 的 secrets.observationJwtSecret</code> 独立密钥验证短时 HS256 Bearer JWT；签发方为 ccsdk-hawkeye、受众为 ccsdk-runtime-observability、唯一权限为 observation.read、主体为 hawkeye-collector，生命周期最多 300 秒。它与 Java 的 Run JWT 密钥分离，不能访问业务 Run 接口。未配置密钥返回 503，无效 Token 返回 401，关闭观测返回 404，携带浏览器 Origin 返回 403。Runtime 有界暂存待采事件，长期观测库由平台维护；读取不消费记录，各采集方独立维护游标，epoch 变化或游标过期返回缺口信息。</p><ul><li>GET /internal/observability/v1/info：instanceId、epoch、版本和覆盖边界。instanceId 自动生成并随观测库持久化，数据源登记时读取；重建观测库后须重新登记。</li><li>GET /internal/observability/v1/records：cursor、limit（1–500），返回 records、nextCursor、oldestCursor、latestCursor、gap、hasMore；空闲期也执行保留策略，记录全部过期时仍返回持久水位及 gap。</li><li>GET /internal/observability/v1/snapshot：Actor、预热池及进程内存快照。</li><li>GET /internal/observability/v1/metrics：Prometheus 数值指标，响应头 X-CCSDK-Instance-ID 必须与登记实例一致。</li></ul><p>本接口只采 Python Runtime、Actor、Worker 及其可观察的工具与成果阶段，不上报浏览器收字/渲染或 Java 链路。面向用户的首字仍是浏览器收到的首条非空正文；本接口的 runtime.first_text 表示 Python 首次收到非空 SDK 正文，二者不能混称。HTTP 202、SDK 首消息、thinking 和 sse_yield 也都不代表浏览器首字。跨进程只用墙钟定位；本地单调时钟计算耗时。预热独立 Trace，领取以 Link 关联。开启观测后收集所有会话及能力的脱敏详细事件，不使用 Capability 白名单，不补录历史。私有证据只进入本出口，包括 SDK 初始化、工具、真实 messageId 对应的 assistant_turn、结果和脱敏 diagnostic 异常；公共正文分片不复制为观测记录，未收到结果的工具以 tool.incomplete 标记。</p></section>
 <section id="configuration"><h2>配置管理</h2><p>管理端使用独立 HS256 Bearer JWT：密钥来自 <code>settings/security</code> 的 <code>secrets.configurationJwtSecret</code>，且必须与执行、观测密钥不同；受众 ccsdk-config，权限 configuration.manage，签发方与 <code>value.runtimeJwtIssuer</code> 一致，必须包含 sub、iat、exp，最长 300 秒。Run JWT 不能修改配置；浏览器 Origin 请求被拒绝。</p><ul><li>GET /internal/config/v1/options：模型、Tool、Skill、MCP、数据源、知识连接、用途和库的下拉选项；模型及其连接均须启用，Skill、MCP、数据源只列启用记录；能力包内部 Service 不进入 Tool 或 MCP 选项。</li><li>GET /internal/config/v1/{resource}：列出记录；有 enabled 字段的资源支持 enabled 过滤，connection_ref 对 models 和 knowledge_libraries 生效。models 按 sort_order、ref 排序，其余按 ref 排序。</li><li>GET /internal/config/v1/{resource}/{ref}：读取完整记录和关联。</li><li>PUT /internal/config/v1/{resource}/{ref}：完整新增或替换记录；须提供全部可编辑字段，capabilities 还须提供 skills、databases、mcps 三组顶层关联数组。校验通过后保存，无发布步骤；生效边界见配置参考。</li><li>PATCH /internal/config/v1/{resource}/{ref}：局部更新已有记录，不存在返回 404；省略字段保持原值。<code>config</code>、设置的 <code>value</code> 合并对象、替换数组，内部 null 删除可选键；提交关联数组时替换该组。</li><li>DELETE /internal/config/v1/{resource}/{ref}：删除未被引用的记录；基础 settings 和 conversation 不可删除。</li></ul><p>resource 支持 capabilities、skills、models、model_connections、database_connections、mcp_servers、knowledge_purposes、knowledge_connections、knowledge_libraries、settings。PUT/PATCH 正文上限为 2 MiB，超出返回 413；字段错误返回 detail.resource/ref/field/code，整笔回滚。配置字段与生效边界见 <a href="../config/README.md">配置参考</a>和<a href="specs/runtime-config-center.md">配置管理契约</a>；密钥、密码和静态 Header 不通过读取接口返回；configured_secrets 表示是否已配置，PUT/PATCH 传 null 保留秘密。能力用 model_ref 选择模型目录；模型下拉仅用于管理端，普通 Run 不接受模型覆盖。</p>
 <p>能力可用的知识用途随 <code>config.knowledgePurposes</code> 读写。每项是已登记且不重复的 <code>ref</code> 和布尔值 <code>required</code>。省略或空数组表示未绑定；PATCH 省略保留、传空数组清空。缺少必需用途的授权库时，本轮在调用模型前失败。旧的顶层 <code>knowledge</code> 不再接受。</p>
+<p id="run-schema-config"><code>config.inputSchema</code> 和 <code>config.outputSchema</code> 均可选。PATCH 对每项执行“省略保留、对象整份替换、外层 null 清除”；PUT 省略即清除。Schema 内的 null 保留，<code>{}</code> 表示启用。输入检查归一化的 <code>{input:{text,attachmentRefs},payload}</code>，不读取身份或 credentials。输出必须是一个完整的 JSON 值；首次失败最多修正两次，计入同一 Run 预算，期间禁止调用工具。修正耗尽或缺少合法终值时失败码为 <code>output_schema_invalid</code>。每份 Schema 和每个结果各限 32 KiB、16 层；方言和引用范围见<a href="specs/runtime-config-center.md">配置管理契约</a>。</p>
+<div class="code-wrap"><div class="code-label">PATCH /internal/config/v1/capabilities/document-writing · 测试示例：文字和文件列表，无需模板</div><button class="copy" type="button">复制</button><pre>{
+  "config": {
+    "inputSchema": {"type":"object","required":["input"],"properties":{"input":{"type":"object","required":["text","attachmentRefs"],"properties":{"text":{"type":"string","pattern":"\\S"},"attachmentRefs":{"type":"array","minItems":1}}}}},
+    "outputSchema": {"type":"object","required":["summary","files"],"additionalProperties":false,"properties":{"summary":{"type":"string","minLength":1},"files":{"type":"array","items":{"type":"string"}}}}
+  }
+}</pre></div>
 <div class="code-wrap"><div class="code-label">PATCH /internal/config/v1/capabilities/ai-platform-guide</div><button class="copy" type="button">复制</button><pre>{
   "config": {"knowledgePurposes": [{"ref": "product-guide", "required": true}]}
 }</pre></div></section>

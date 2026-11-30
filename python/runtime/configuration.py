@@ -2,6 +2,7 @@
 import copy
 
 from runtime.config_fields import SETTING_SECTIONS, ConfigurationError, knowledge_purpose_refs
+from runtime.run_schemas import RUN_SCHEMA_FIELDS
 
 
 def setting_value(row):
@@ -322,7 +323,8 @@ def validate_configuration(rows):
         if model is None: invalid('model_ref', 'config_reference_missing')
         config = row['config']
         allowed = {'runtime', 'execution', 'attachments', 'toolRefs', 'requiredToolRefs', 'instructions',
-                   'instructionRefs', 'operationRefs', 'params', 'templates', 'data', 'auth', 'knowledgePurposes'}
+                   'instructionRefs', 'operationRefs', 'params', 'templates', 'data', 'auth', 'knowledgePurposes',
+                   *RUN_SCHEMA_FIELDS}
         if not isinstance(config, dict) or set(config) - allowed:
             invalid('config', 'capability_config_invalid')
         if set(knowledge_purpose_refs(row['ref'], config)) - rows['knowledge_purposes'].keys():
@@ -374,6 +376,10 @@ def validate_configuration(rows):
                     invalid('config.templates', 'template_unavailable')
             _validated(entry['_configuration'])
             _runtime_configuration(entry['_configuration'])
+        else:
+            # 停用能力不装配执行入口，但新保存的契约也不能留到启用才暴露错误。
+            from runtime.capabilities import validate_run_schemas
+            validate_run_schemas(row['ref'], config)
     baseline = deployment_document(rows, allow_disabled=True)
     baseline['databases'] = {ref:database_document(item)
         for ref,item in rows['database_connections'].items()}
@@ -385,5 +391,7 @@ def validate_configuration(rows):
 def configuration_summary(entry):
     """记录本轮实际非秘密内容；不为此引入发布表或保存连接凭据。"""
     capability=entry['capability']
-    return {key:copy.deepcopy(capability.get(key)) for key in
+    summary = {key:copy.deepcopy(capability.get(key)) for key in
         ('ref','title','description','_body','instructions','runtime','_skills','tools','data','_mcp_allowlists','params','templates')}
+    summary.update({key: copy.deepcopy(capability[key]) for key in RUN_SCHEMA_FIELDS if key in capability})
+    return summary

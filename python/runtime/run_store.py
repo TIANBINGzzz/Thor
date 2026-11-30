@@ -21,11 +21,13 @@ from pathlib import Path
 from typing import Any
 
 from runtime.event_display import with_display_name
+from runtime.run_schemas import RUN_SCHEMA_FIELDS
 
 
 RUN_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,255}$")
 STATUSES = {"queued", "running", "waiting", "succeeded", "failed", "cancelled"}
 TERMINAL_STATUSES = ("succeeded", "failed", "cancelled")
+NO_RESULT = object()  # JSON null 也是一个已验收的结果。
 SECRET_KEYS = {
     "authorization",
     "apikey",
@@ -68,6 +70,27 @@ def _redact(value: Any) -> Any:
 def _json(value: Any) -> str:
     """过滤敏感字段后生成紧凑 JSON，未知类型按字符串序列化。"""
     return json.dumps(_redact(value), ensure_ascii=False, separators=(",", ":"), default=str)
+
+
+def _metadata_json(metadata: Mapping[str, Any]) -> str:
+    """凭据仍从元数据剔除；可信 Schema 的属性名和定义原样保留，否则重派契约会改变。"""
+    safe = _redact(metadata)
+    effective = metadata.get('effectiveConfiguration')
+    if isinstance(effective, Mapping):
+        safe['effectiveConfiguration'].update({key: effective[key] for key in RUN_SCHEMA_FIELDS if key in effective})
+    return json.dumps(safe, ensure_ascii=False, separators=(',', ':'), default=str)
+
+
+def _request_hash(request: Any) -> str | None:
+    if request is None:
+        return None
+    # 业务正文完整参与幂等；传输凭据不参与。递归脱敏会让不同正文产生相同摘要。
+    wire = request.to_dict() if hasattr(request, 'to_dict') else {
+        key: value for key, value in request.items() if key != 'credentials'}
+    digest = hashlib.sha256(json.dumps(wire, ensure_ascii=False, sort_keys=True,
+                                       separators=(',', ':'), default=str).encode('utf-8')).hexdigest()
+    # 旧版 payload 摘要会漏掉部分键，不能据此证明重投相同；纯文本/附件的旧摘要仍是完整的。
+    return 'v2:' + digest if 'payload' in wire else digest
 
 
 class RunStore:
@@ -116,6 +139,10 @@ class RunStore:
                     ON run_events(run_id, sequence);
                 CREATE INDEX IF NOT EXISTS idx_runs_retention
                     ON runs(status, updated_at);
+                CREATE TABLE IF NOT EXISTS run_results (
+                    run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
+                    result_json TEXT NOT NULL
+                );
                 -- 旧版另存了分块映射，公开出处已保存在 run_events。
                 DROP TABLE IF EXISTS run_knowledge_sources;
                 CREATE TABLE IF NOT EXISTS artifacts (
@@ -276,7 +303,7 @@ class RunStore:
             metadata['clientRuntime'] = values
             metadata['clientRuntimeAppliedAt'] = applied_at
             self._connection.execute('UPDATE runs SET metadata_json=?, updated_at=? WHERE run_id=?',
-                                      (_json(metadata), applied_at, run_id))
+                                      (_metadata_json(metadata), applied_at, run_id))
             self._connection.commit()
 
     def list_runs_by_session(
@@ -362,25 +389,7 @@ class RunStore:
             metadata = metadata or {}
             business_session_id = business_session_id or getattr(request, "business_session_id", None)
             capability_ref = capability_ref or getattr(request, "capability_ref", None)
-        request_hash = None
-        if request is not None:
-            try:
-                # Credentials are transport-only.  Excluding them keeps an
-                # idempotent retry valid when a short-lived bearer is
-                # refreshed, while the request's non-secret shape still has
-                # to match the original Run.
-                wire = request.to_dict()
-            except AttributeError:
-                wire = request
-            request_hash = hashlib.sha256(
-                json.dumps(
-                    _redact(wire),
-                    ensure_ascii=False,
-                    sort_keys=True,
-                    separators=(",", ":"),
-                    default=str,
-                ).encode("utf-8")
-            ).hexdigest()
+        request_hash = _request_hash(request)
         created = _now_ms()
         with self._lock:
             row = self._connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
@@ -400,7 +409,7 @@ class RunStore:
                         request_hash,
                         0,
                         None,
-                        _json(metadata or {}),
+                        _metadata_json(metadata or {}),
                         created,
                         created,
                     ),
@@ -408,20 +417,24 @@ class RunStore:
                 self._connection.commit()
                 row = self._connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             else:
-                # A retry is idempotent only for the same ownership context.
-                # Do not return an existing Run to a different tenant/user.
-                for field, supplied in (
-                    ("tenant_id", tenant_id),
-                    ("user_id", user_id),
-                    ("business_session_id", business_session_id),
-                    ("capability_ref", capability_ref),
-                ):
-                    stored = row[field]
-                    if (supplied is not None or stored is not None) and supplied != stored:
-                        raise PermissionError(f"Run ownership mismatch: {run_id}")
-                stored_hash = row["request_hash"]
-                if request_hash is not None and stored_hash is not None and request_hash != stored_hash:
-                    raise PermissionError(f"Run request mismatch: {run_id}")
+                self._check_retry(row, tenant_id, user_id, business_session_id, capability_ref, request_hash)
+            return self._run_row(row)
+
+    @staticmethod
+    def _check_retry(row, tenant_id, user_id, business_session_id, capability_ref, request_hash):
+        if (row['tenant_id'], row['user_id'], row['business_session_id'], row['capability_ref']) != (
+                tenant_id, user_id, business_session_id, capability_ref):
+            raise PermissionError(f"Run ownership mismatch: {row['run_id']}")
+        if request_hash is not None and request_hash != row['request_hash']:
+            raise PermissionError(f"Run request mismatch: {row['run_id']}")
+
+    def matching_run(self, run_id: str, *, request, tenant_id, user_id,
+                     business_session_id, capability_ref) -> dict[str, Any] | None:
+        """先核对既有 Run 的归属和请求摘要，不为探测或无效输入建记录。"""
+        with self._lock:
+            row = self._connection.execute("SELECT * FROM runs WHERE run_id=?", (_validate_run_id(run_id),)).fetchone()
+            if row is not None:
+                self._check_retry(row, tenant_id, user_id, business_session_id, capability_ref, _request_hash(request))
             return self._run_row(row)
 
     def get_run(self, run_id: str) -> dict[str, Any] | None:
@@ -448,8 +461,8 @@ class RunStore:
             row = self._connection.execute("SELECT * FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             return self._run_row(row)
 
-    def finish_run(self, run_id: str, event: Mapping[str, Any]) -> list[dict[str, Any]]:
-        """同一事务结算待确认引导、保存 Run 终态和终态事件，提交后按序返回待通知事件。"""
+    def finish_run(self, run_id: str, event: Mapping[str, Any], *, result: Any = NO_RESULT) -> list[dict[str, Any]]:
+        """同一事务结算引导、成功结果与终态事件；回滚或另一终态抢先提交时不产生结果。"""
         run_id = _validate_run_id(run_id)
         status = {'run.completed': 'succeeded', 'run.failed': 'failed', 'run.cancelled': 'cancelled'}[event['type']]
         error = event['payload'].get('code')
@@ -461,10 +474,20 @@ class RunStore:
             )
             if not changed.rowcount:
                 return []
+            if status == 'succeeded' and result is not NO_RESULT:
+                self._connection.execute("INSERT INTO run_results(run_id,result_json) VALUES (?,?)",
+                    (run_id, json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(',', ':'))))
             events = [self._write_steering_status(run_id, row['message_id'], 'unknown', 'run_ended')
                       for row in self._pending_steering(run_id)]
             events.append(self._insert_event(run_id, event))
             return events
+
+    def get_result(self, run_id: str) -> Any:
+        """仅单 Run 鉴权查询使用；不随通用记录、会话列表或观测读取正文。"""
+        with self._lock:
+            row = self._connection.execute("SELECT result_json FROM run_results WHERE run_id=?",
+                                           (_validate_run_id(run_id),)).fetchone()
+            return json.loads(row['result_json']) if row else NO_RESULT
 
     def cleanup_expired(self, *, now_ms: int | None = None) -> int:
         """删除进入终态满 24 小时的 Run 事件，保留 Run 状态行。"""

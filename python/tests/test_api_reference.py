@@ -10,6 +10,7 @@ import server
 from runtime.auth import encode_hs256_jwt, verify_run_jwt
 from runtime.protocol import AgentRunRequest
 from runtime.event_display import with_display_name
+from runtime.run_schemas import compile_schema, validate_output, validate_value
 
 
 class ReferenceParser(HTMLParser):
@@ -79,6 +80,16 @@ class APIReferenceTests(unittest.TestCase):
                     if example.lstrip().startswith('{')]
         catalogs = [item['capabilities'] for item in examples if 'capabilities' in item]
         self.assertEqual(catalogs, [[item.to_public_dict() for item in server.CAPABILITIES.values()]])
+
+    def test_documented_writing_contract_accepts_the_example_get_result(self):
+        examples = [json.loads(item) for item in self.page.examples if item.lstrip().startswith('{')]
+        contract, = [item['config'] for item in examples if 'outputSchema' in item.get('config', {})]
+        answer, = [item['run']['result'] for item in examples if 'result' in item.get('run', {})]
+        validate_value(compile_schema(contract['inputSchema']), {
+            'input': {'text': '请写实训简报', 'attachmentRefs': [
+                {'fileId': 'agenda', 'purpose': 'input'}, {'fileId': 'attendance', 'purpose': 'reference'}]},
+            'payload': {}})
+        validate_output(compile_schema(contract['outputSchema']), answer)
 
     def test_event_examples_use_the_python_display_dictionary(self):
         events = [json.loads(example) for example in self.page.examples

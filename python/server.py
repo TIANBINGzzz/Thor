@@ -12,7 +12,7 @@ import time
 import platform
 import importlib.metadata
 from contextlib import aclosing, asynccontextmanager
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any
@@ -33,7 +33,9 @@ from runtime.citations import SOURCE_KINDS, answer_resources
 from runtime.mcp_auth import validate_capability_credentials
 from runtime.protocol import AgentRunRequest, ProtocolError, SteeringRequest
 from runtime.process import stream_agent, ClientWorkerProcess
-from runtime.run_store import RunStore
+from runtime.run_schemas import (RUN_SCHEMA_FIELDS, RunSchemaError, compile_schema, parse_wire_float,
+                                 validate_output, validate_value)
+from runtime.run_store import NO_RESULT, RunStore
 from runtime.run_queue import QueuedRun, RunQueue, RunQueueError
 from runtime.artifact_delivery import ArtifactDelivery
 from runtime.event_display import ToolCallDisplays, with_display_name
@@ -51,7 +53,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 LOGGER = logging.getLogger("ccsdk.runtime")
 OBSERVATION_SECRETS: dict[str, tuple[str, ...]] = {}
 RUN_TIMINGS: dict[str, telemetry.Timing] = {}
-RUN_CONFIGURATIONS: dict[str, dict[str, Any]] = {}
+RUN_EXECUTION_ENTRIES: dict[str, dict[str, Any]] = {}
 
 
 OBSERVATION = create_observer(PROJECT_ROOT)
@@ -71,7 +73,15 @@ RUN_STORE = RunStore(application_settings()['server']['run-db'])
 internal_tasks: dict[str, asyncio.Task[Any]] = {}
 internal_cancellations: dict[str, asyncio.Task[Any]] = {}
 internal_steering_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
-pending_terminals: dict[str, dict[str, Any]] = {}
+
+@dataclass
+class _WorkerCompletion:
+    """候选独立于公共事件，只能在收尾时验收并写入单 Run 结果。"""
+    event: dict[str, Any]
+    candidate: Any
+
+
+pending_terminals: dict[str, dict[str, Any] | _WorkerCompletion] = {}
 ARTIFACT_DELIVERY: ArtifactDelivery | None = None
 TOOL_DISPLAYS = ToolCallDisplays()
 internal_subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
@@ -222,7 +232,7 @@ async def internal_capabilities():
                         headers={"cache-control": "no-store"})
 
 
-async def _small_json(request: Request, maximum: int = MAX_PROMPT_BYTES) -> dict[str, Any]:
+async def _small_json(request: Request, maximum: int = MAX_PROMPT_BYTES, *, parse_float=None) -> dict[str, Any]:
     """读取 HTTP 请求体并按字节上限校验，返回 JSON 对象，空请求返回空字典。"""
     body = await request.body()
     if len(body) > maximum:
@@ -230,7 +240,7 @@ async def _small_json(request: Request, maximum: int = MAX_PROMPT_BYTES) -> dict
     if not body:
         return {}
     try:
-        value = json.loads(body)
+        value = json.loads(body, parse_float=parse_float)
     except json.JSONDecodeError as error:
         raise ValueError("请求体不是合法 JSON") from error
     if not isinstance(value, dict):
@@ -358,11 +368,14 @@ def _public_internal_event(run_id: str, raw: dict[str, Any]) -> dict[str, Any] |
             for key in ("inputTokens", "outputTokens", "turns")
             if isinstance(raw.get(key), (int, float)) and not isinstance(raw.get(key), bool)
         }
+        failure_code = raw.get('code')
+        if failure_code not in ('upstream_service_error', 'output_schema_invalid', 'execution_budget_exceeded',
+                                'sdk_timeout', 'timeout'):
+            failure_code = 'sdk_execution_error'
         return {
             "runId": run_id,
             "type": "run.completed" if ok else "run.failed",
-            "payload": usage if ok else {**usage, "code": (
-                "upstream_service_error" if raw.get("code") == "upstream_service_error" else "sdk_execution_error")},
+            "payload": usage if ok else {**usage, "code": failure_code},
         }
     if raw_type == "error":
         return {"runId": run_id, "type": "run.failed", "payload": {"code": "runtime_error"}}
@@ -436,12 +449,28 @@ def _observe_artifact(run_id, event):
                 'timing.local_duration_ms':event['elapsedMs'],'measurement.boundary':'runtime_http_client'})
 
 
+def _output_schema(run_id: str) -> dict[str, Any] | None:
+    # 执行中每个增量走本轮内存配置；收尾或延迟回调仍按持久化的契约分流。
+    entry = RUN_EXECUTION_ENTRIES.get(run_id)
+    if entry is not None:
+        return entry.get('capability', {}).get('outputSchema')
+    run = RUN_STORE.get_run(run_id) or {}
+    return run.get('metadata', {}).get('effectiveConfiguration', {}).get('outputSchema')
+
+
 def _record_observation(run_id: str, raw: dict[str, Any] | None) -> None:
     """私有观测尽力写入；诊断存储故障不能改变业务结果或阻断 Run 清理。"""
     if raw is None:
         return
     try:
         if OBSERVATION.enabled:
+            if raw.get('type') in telemetry.EVIDENCE_TYPES and _output_schema(run_id) is not None:
+                # SDK 错误、工具参数及思考可能回述候选，结构化轮的证据只采集标识和计数。
+                raw = {key: raw[key] for key in ('type', 'scope', 'id', 'name', 'messageId', 'sessionId',
+                       'ok', 'code', 'turns', 'isError', 'inputTokens', 'outputTokens', 'durationMs',
+                       'costUsd', 'exceptionType') if key in raw}
+            elif 'structuredResult' in raw:
+                raw = {key: value for key, value in raw.items() if key != 'structuredResult'}
             OBSERVATION.sdk(run_id,raw)
             if raw.get('type') == 'client_acquired':
                 warm=raw.get('warmRunId')
@@ -472,6 +501,8 @@ def _record_exception(run_id: str, error: Exception) -> None:
 
 async def _handle_agent_event(run_id: str, raw: dict[str, Any]) -> None:
     """分流私有观测、产物和公共事件，暂存终态直到文件交付收尾。"""
+    if raw.get('type') in {'text', 'thinking'} and _output_schema(run_id) is not None:
+        return
     if raw.get('type') == 'client_steer_ack':
         if raw.get('run_id') == run_id:
             await _update_steering(run_id, raw['message_id'], raw['status'], raw.get('code'))
@@ -499,22 +530,39 @@ async def _handle_agent_event(run_id: str, raw: dict[str, Any]) -> None:
         return
     if public['type'] in {'run.completed', 'run.failed'}:
         # SDK 已结束，但交付物可能仍在上传；终态在上传收敛后统一发布。
-        pending_terminals[run_id] = public
+        pending_terminals[run_id] = (_WorkerCompletion(public, raw['structuredResult'])
+                                    if public['type'] == 'run.completed' and 'structuredResult' in raw else public)
     else:
         await _publish_internal_event(run_id, public)
 
 
-async def _finish_run(run_id: str, event: dict[str, Any]) -> None:
+async def _finish_run(run_id: str, event: dict[str, Any] | _WorkerCompletion) -> None:
     """等待产物上传收尾后保存并发布 Run 终态，避免覆盖已有终态。"""
     delivery = _artifact_delivery()
     if any(item['status'] in {'pending', 'uploading'} for item in delivery.list(run_id)):
         await _run_phase(run_id, {'name': 'saving_files'})
     await delivery.wait(run_id)
+    result = NO_RESULT
+    if isinstance(event, _WorkerCompletion):
+        result, event = event.candidate, event.event
     if event['type'] == 'run.completed':
-        resources = await asyncio.to_thread(answer_resources, RUN_STORE, run_id)
-        event = {**event, 'payload': {**event.get('payload', {}), 'retrieverResources': resources}}
+        schema = _output_schema(run_id)
+        if schema is None:
+            result = NO_RESULT
+            resources = await asyncio.to_thread(answer_resources, RUN_STORE, run_id)
+        else:
+            try:
+                # 包含正常退出却没发结果事件的情况；不得用普通完成兜底。
+                validate_output(compile_schema(schema), result)
+            except RunSchemaError:
+                event = {**event, 'type': 'run.failed',
+                         'payload': {**event.get('payload', {}), 'code': 'output_schema_invalid'}}
+                result = NO_RESULT
+            resources = {'version': 1, 'items': []}
+        if event['type'] == 'run.completed':
+            event = {**event, 'payload': {**event.get('payload', {}), 'retrieverResources': resources}}
     terminal = with_display_name({'protocolVersion': 'agent-events/v1', **event})
-    for stored in RUN_STORE.finish_run(run_id, terminal):
+    for stored in RUN_STORE.finish_run(run_id, terminal, result=result):
         await _notify_stored_event(stored)
 
 
@@ -546,7 +594,7 @@ async def _handle_client_public_event(run_id: str, raw: dict[str, Any]) -> None:
         except (KeyError, ValueError):
             LOGGER.warning("无法保存 Client session 引用：run=%s", run_id)
     # Actor 任务可能创建于上一轮；回调必须显式绑定当前 Run 的服务连接。
-    with configuration_scope(RUN_CONFIGURATIONS.get(run_id)):
+    with configuration_scope(RUN_EXECUTION_ENTRIES.get(run_id, {}).get('_configuration')):
         await _handle_agent_event(run_id, raw)
 
 
@@ -631,6 +679,25 @@ def _runtime_mode_for_request(run_request: AgentRunRequest, execution_entry=None
         return "client"
     mode = runtime_mode_for(run_request.capability_ref, capability_config=local['capability'])
     return mode
+
+
+def _run_route(run_request, claims, execution_entry, *, metadata=None) -> tuple[str, str]:
+    """登记时选择执行方式；重派必须留在首次绑定的工作区，队列和 Worker 使用同一路由。"""
+    key = _client_session_key(run_request, claims)
+    if metadata is None:
+        return _runtime_mode_for_request(run_request, execution_entry), key
+    mode, saved_key = metadata.get('runtimeMode'), metadata.get('sessionKey')
+    if mode == 'query' and saved_key is None:
+        return mode, key
+    if mode == 'client' and isinstance(saved_key, str):
+        # 已冻结的键决定 Actor 和目录；即使本机记录损坏也不能跨本次授权归属路由。
+        try:
+            owner = json.loads(saved_key)
+        except ValueError:
+            owner = None
+        if owner == json.loads(key):
+            return mode, saved_key
+    raise RuntimeError('run_execution_route_invalid')
 
 
 async def _run_phase(run_id: str, payload: dict[str, Any]) -> None:
@@ -752,16 +819,16 @@ def _internal_worker_payload(
     return payload
 
 
-async def _execute_internal_run(run_request, claims, *, execution_entry=None, queued_run=None):
+async def _execute_internal_run(run_request, claims, *, execution_entry=None, queued_run=None, route=None):
     execution_entry = execution_entry or await asyncio.to_thread(load_execution_entry, run_request.capability_ref)
     document = execution_entry.get('_configuration')
-    RUN_CONFIGURATIONS[run_request.run_id] = document
+    RUN_EXECUTION_ENTRIES[run_request.run_id] = execution_entry
     try:
         with configuration_scope(document):
             return await _execute_internal_run_bound(run_request, claims, execution_entry=execution_entry,
-                                                     queued_run=queued_run)
+                                                     queued_run=queued_run, route=route)
     finally:
-        RUN_CONFIGURATIONS.pop(run_request.run_id, None)
+        RUN_EXECUTION_ENTRIES.pop(run_request.run_id, None)
 
 
 async def _execute_internal_run_bound(
@@ -770,6 +837,7 @@ async def _execute_internal_run_bound(
     *,
     execution_entry: dict[str, Any] | None = None,
     queued_run: QueuedRun | None = None,
+    route: tuple[str, str] | None = None,
 ) -> None:
     """接收已鉴权 Run 请求，准备附件并分派 Query 或 Client 执行，更新状态、发布事件及清理输入；无返回值。"""
     run_id = run_request.run_id
@@ -789,8 +857,7 @@ async def _execute_internal_run_bound(
     try:
         execution_entry = execution_entry or load_execution_entry(
             run_request.capability_ref, tenant_id=claims['tenant'])
-        runtime_mode = _runtime_mode_for_request(run_request, execution_entry)
-        session_key = _client_session_key(run_request, claims)
+        runtime_mode, session_key = route or _run_route(run_request, claims, execution_entry)
         if queued_run is None:
             queued_run = RUN_QUEUE.enqueue(session_key, timeout_ms=RUN_QUEUE_TIMEOUT_MS)
         timing.mark('enqueued')
@@ -940,8 +1007,19 @@ async def _execute_internal_run_bound(
 async def internal_create_run(request: Request):
     """解析并鉴权创建请求，幂等登记和调度 Run，返回公开状态及 SSE 地址，错误时返回 HTTP 错误响应。"""
     timing = telemetry.Timing('runtime', active=OBSERVATION.enabled)
+    precision_lost = False
+
+    def read_number(token: str) -> float:
+        # 协议中只有业务 payload 能携带数值；先记住舍入，再按已授权 Run 的实际契约判断。
+        nonlocal precision_lost
+        try:
+            return parse_wire_float(token)
+        except RunSchemaError:
+            precision_lost = True
+            return float(token)
+
     try:
-        payload = await _small_json(request, INTERNAL_BODY_BYTES)
+        payload = await _small_json(request, INTERNAL_BODY_BYTES, parse_float=read_number)
         run_request = AgentRunRequest.from_dict(payload)
         claims = _authorize_new_request(request, run_request)
     except (ValueError, ProtocolError, _InternalAuthError) as error:
@@ -952,65 +1030,20 @@ async def internal_create_run(request: Request):
 
     capability = run_request.capability_ref or "conversation"
     try:
-        execution_entry = await asyncio.to_thread(load_execution_entry, capability, tenant_id=claims['tenant'])
-        validate_capability_credentials(execution_entry['capability'], run_request.credentials)
-        runtime_mode = _runtime_mode_for_request(run_request, execution_entry)
-        if run_request.input.attachment_refs and not execution_entry['capability'].get('supports_attachments', False):
-            return _plain("capability_does_not_support_attachments", 400)
-        attachment_policy = execution_entry['capability'].get('_attachment_policy', {})
-        if attachment_policy.get('max_files') is not None and len(run_request.input.attachment_refs) > attachment_policy['max_files']:
-            return _plain('attachment_count_exceeded', 400)
-        async with internal_runs_lock:
-            existing = RUN_STORE.get_run(run_request.run_id)
-            run = RUN_STORE.create_run(
-                run_request.run_id,
-                request=run_request,
-                tenant_id=claims["tenant"],
-                user_id=claims["sub"],
-                business_session_id=(run_request.business_session_id or claims.get("businessSessionId")),
-
-                capability_ref=capability,
-                metadata={
-                    "effectiveConfiguration": configuration_summary(execution_entry),
-                    "messageId": run_request.message_id,
-                    "runtimeMode": runtime_mode,
-                    "domainName": run_request.domain_name,
-                    "sessionKey": _client_session_key(run_request, claims) if runtime_mode == "client" else None,
-                },
-            )
-            # A process restart leaves a persisted queued/running record but
-            # no asyncio task. Re-posting the same run from Java is the MVP
-            # recovery handshake; it must not create a second task in-process.
-            if run.get("status") not in TERMINAL_RUN_STATUSES and run_request.run_id not in internal_tasks:
-                if timing.active:
-                    RUN_TIMINGS[run_request.run_id] = timing
-                manager = SESSION_MANAGER if runtime_mode == 'client' else None
-                key = _client_session_key(run_request, claims)
-                try:
-                    queued_run = RUN_QUEUE.enqueue(key, timeout_ms=RUN_QUEUE_TIMEOUT_MS)
-                except RunQueueError as error:
-                    # 仍返回 Run 与 SSE 地址，过载和超时走已提交 Run 的统一终态。
-                    await _finish_run(run_request.run_id, {"runId": run_request.run_id, "type": "run.failed",
-                                    "payload": {"code": error.code}})
-                    run = RUN_STORE.get_run(run_request.run_id)
-                    RUN_TIMINGS.pop(run_request.run_id, None)
-                    queued_run = None
-                if queued_run is not None:
-                    if manager:
-                        manager.pin_session(key)
-                    task = asyncio.create_task(
-                        _execute_internal_run(run_request, claims, execution_entry=execution_entry, queued_run=queued_run),
-                        name=f"ccsdk-run:{run_request.run_id}",
-                    )
-                    internal_tasks[run_request.run_id] = task
-                    task.add_done_callback(partial(_release_scheduled_run, run_request.run_id, queued_run, manager, key))
-    except (KeyError, PermissionError, ValueError) as error:
-        return _plain(str(error), 409 if isinstance(error, PermissionError) else 400)
+        run, created = await _dispatch_run(run_request, claims, capability, timing, precision_lost=precision_lost)
+    except RunSchemaError as error:
+        return JSONResponse({'detail': {'code': 'input_schema_invalid', 'path': error.path, 'rule': error.rule}},
+                            status_code=400, headers={'cache-control': 'no-store'})
+    except PermissionError:
+        # 只报告冲突，不透露已登记 Run 的归属或哪部分正文匹配。
+        return _plain('run_request_conflict', 409)
+    except (KeyError, ValueError) as error:
+        return _plain(str(error), 400)
     except RuntimeError:
         return _plain("execution_configuration_invalid", 503)
     if OBSERVATION.enabled:
         request.state.observation_run=run_request.run_id
-        if existing is None:
+        if created:
             OBSERVATION.count('ccsdk_runs_created_total')
             _observe_run(run)
     if RUN_TIMINGS.get(run_request.run_id) is timing:
@@ -1022,8 +1055,88 @@ async def internal_create_run(request: Request):
             "run": _public_run(run),
             "eventsUrl": f"/internal/v1/runs/{run_request.run_id}/events",
         },
-        status_code=202 if existing is None else 200,
+        status_code=202 if created else 200,
     )
+
+
+async def _dispatch_run(run_request: AgentRunRequest, claims, capability: str, timing, *, precision_lost=False):
+    """相同授权及请求可读取已登记状态；只有真正执行时才重新检查能力和当轮凭据。"""
+    run_id = run_request.run_id
+    binding = dict(request=run_request, tenant_id=claims['tenant'], user_id=claims['sub'],
+                   business_session_id=run_request.business_session_id or claims.get('businessSessionId'),
+                   capability_ref=capability)
+
+    def dispatched(run):
+        return run is not None and (run['status'] in TERMINAL_RUN_STATUSES or run_id in internal_tasks)
+
+    def matching():
+        run = RUN_STORE.matching_run(run_id, **binding)
+        if run and precision_lost and 'inputSchema' in run['metadata'].get('effectiveConfiguration', {}):
+            # 原请求已通过精度校验；当前正文即便舍入后摘要相同也不可能是原请求。
+            raise PermissionError('run_request_conflict')
+        return run
+
+    run = matching()
+    if dispatched(run):
+        return run, False
+    try:
+        execution_entry = await asyncio.to_thread(load_execution_entry, capability, tenant_id=claims['tenant'])
+    except Exception:
+        # 等待配置期间若另一请求已经登记并在执行或结束，本次只读该 Run，仍核对身份与正文。
+        run = matching()
+        if dispatched(run):
+            return run, False
+        raise
+    async with internal_runs_lock:
+        # 等待读配置时，同 Run 的另一份请求可能已登记，不能重复调度或套用新契约。
+        run = matching()
+        if dispatched(run):
+            return run, False
+        cap = execution_entry['capability']
+        validate_capability_credentials(cap, run_request.credentials)
+        refs = run_request.input.attachment_refs
+        if refs and not cap.get('supports_attachments', False):
+            raise ValueError('capability_does_not_support_attachments')
+        maximum = cap.get('_attachment_policy', {}).get('max_files')
+        if maximum is not None and len(refs) > maximum:
+            raise ValueError('attachment_count_exceeded')
+        created = run is None
+        runtime_mode, key = _run_route(run_request, claims, execution_entry,
+                                       metadata=None if created else run['metadata'])
+        if created:
+            if 'inputSchema' in cap:
+                if precision_lost:
+                    raise RunSchemaError('/payload', 'numberPrecision')
+                validate_value(compile_schema(cap['inputSchema']),
+                               {'input': run_request.input.to_dict(), 'payload': run_request.payload})
+            run = RUN_STORE.create_run(run_id, **binding, metadata={
+                'effectiveConfiguration': configuration_summary(execution_entry), 'messageId': run_request.message_id,
+                'runtimeMode': runtime_mode, 'domainName': run_request.domain_name,
+                'sessionKey': key if runtime_mode == 'client' else None})
+        else:
+            frozen = run['metadata'].get('effectiveConfiguration', {})
+            # 与执行路由一起固定原 Schema（含原本未配置）；工具权限、连接和凭据取本次授权。
+            cap = {key: value for key, value in cap.items() if key not in RUN_SCHEMA_FIELDS}
+            cap.update({key: frozen[key] for key in RUN_SCHEMA_FIELDS if key in frozen})
+            execution_entry = {**execution_entry, 'capability': cap}
+
+        if timing.active:
+            RUN_TIMINGS[run_id] = timing
+        manager = SESSION_MANAGER if runtime_mode == 'client' else None
+        try:
+            queued_run = RUN_QUEUE.enqueue(key, timeout_ms=RUN_QUEUE_TIMEOUT_MS)
+        except RunQueueError as error:
+            # 过载沿用已提交 Run 的终态与 SSE。
+            await _finish_run(run_id, {'runId': run_id, 'type': 'run.failed', 'payload': {'code': error.code}})
+            RUN_TIMINGS.pop(run_id, None)
+            return RUN_STORE.get_run(run_id), created
+        if manager:
+            manager.pin_session(key)
+        task = asyncio.create_task(_execute_internal_run(run_request, claims, execution_entry=execution_entry,
+                                     queued_run=queued_run, route=(runtime_mode, key)), name=f'ccsdk-run:{run_id}')
+        internal_tasks[run_id] = task
+        task.add_done_callback(partial(_release_scheduled_run, run_id, queued_run, manager, key))
+        return run, created
 
 
 def _release_scheduled_run(run_id, queued_run, manager, key, task):
@@ -1142,7 +1255,7 @@ def internal_session_runs(
 
 @app.get("/internal/v1/runs/{run_id}")
 async def internal_get_run(run_id: str, request: Request):
-    """按 Run 标识及请求 JWT 校验访问权，返回公开状态，不存在或鉴权失败时返回错误响应。"""
+    """校验绑定该 Run 的 JWT，再返回状态和本轮已验收的结构化结果。"""
     run = RUN_STORE.get_run(run_id)
     if run is None:
         return _plain("Run 不存在", 404)
@@ -1150,7 +1263,11 @@ async def internal_get_run(run_id: str, request: Request):
         _authorize_internal(request, run, consume_jti=False)
     except _InternalAuthError as error:
         return _plain(str(error), 503 if str(error) == "Runtime JWT 未配置" else 401)
-    return {"run": _public_run(run)}
+    public = _public_run(run)
+    if run['status'] == 'succeeded' and 'outputSchema' in run['metadata'].get('effectiveConfiguration', {}):
+        if (result := RUN_STORE.get_result(run_id)) is not NO_RESULT:
+            public['result'] = result
+    return JSONResponse({'run': public}, headers={'cache-control': 'no-store'})
 
 
 @app.get("/internal/v1/runs/{run_id}/events")

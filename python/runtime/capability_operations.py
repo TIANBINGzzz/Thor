@@ -20,6 +20,7 @@ from referencing import Registry
 from data_access.results import json_value
 from runtime.asset_registry import ENTRY_NAME
 from runtime.claude_sdk import create_sdk_mcp_server, run_tool_thread, sdk_tool
+from runtime.run_schemas import schema_children
 
 
 OperationHandler = Callable[["CapabilityContext", dict[str, Any]], Any]
@@ -230,20 +231,10 @@ def _schema(value, label):
                     for key in ('$ref', '$dynamicRef')):
                 raise RuntimeError(f"{label}只允许本地 Schema 引用")
             # 仅遍历子 Schema，properties 的业务字段名、const/default 等值不是 Schema。
-            for key in ('properties', 'patternProperties', '$defs', 'definitions', 'dependentSchemas'):
-                children = node.get(key)
-                if isinstance(children, dict):
-                    for child in children.values():
-                        local_refs(child)
-            for key in ('additionalProperties', 'unevaluatedProperties', 'propertyNames',
-                        'items', 'additionalItems', 'unevaluatedItems', 'contains',
-                        'not', 'if', 'then', 'else', 'contentSchema'):
-                local_refs(node.get(key))
-            for key in ('allOf', 'anyOf', 'oneOf', 'prefixItems'):
-                children = node.get(key)
-                if isinstance(children, list):
-                    for child in children:
-                        local_refs(child)
+            for _, child in schema_children(node):
+                local_refs(child)
+            # Operation 原有静态约束还检查旧版关键字，Run 契约只使用 Draft 2020-12。
+            local_refs(node.get('additionalItems'))
     local_refs(value)
     try:
         Draft202012Validator.check_schema(value)

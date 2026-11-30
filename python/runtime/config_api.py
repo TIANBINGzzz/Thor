@@ -1,5 +1,6 @@
 """第三方配置管理：校验后保存即生效，执行 JWT 不授予管理权限。"""
 import asyncio
+import json
 from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -7,6 +8,7 @@ from runtime.auth import JWTError, _verify_signed_claims
 from runtime.config_store import TABLES, config_store
 from runtime.configuration import setting_value, validate_configuration
 from runtime.config_fields import ConfigurationError, ConfigurationNotFound
+from runtime.run_schemas import RUN_SCHEMA_FIELDS, RunSchemaError, parse_wire_float
 
 router = APIRouter(prefix='/internal/config/v1')
 
@@ -33,6 +35,29 @@ async def authorize(request):
 
 def resource_table(resource):
     if resource not in TABLES: raise HTTPException(404, 'configuration_resource_not_found')
+
+
+class _WireNumber(str):
+    """仅用于区分原始 JSON 的小数 token 和业务字符串。"""
+
+
+def _check_schema_numbers(body, config, ref):
+    # 仅复查这两个契约中的原始小数；其他业务配置继续使用原先的 JSON 解析语义。
+    if not isinstance(config, dict) or not any(isinstance(config.get(key), dict) for key in RUN_SCHEMA_FIELDS):
+        return
+    raw_config = json.loads(body, parse_float=_WireNumber)['config']
+    for key in RUN_SCHEMA_FIELDS:
+        pending = [raw_config.get(key)]
+        while pending:
+            node = pending.pop()
+            if isinstance(node, _WireNumber):
+                try:
+                    parse_wire_float(node)
+                except RunSchemaError as error:
+                    raise ConfigurationError('capabilities', ref, 'config.' + key, error.rule) from None
+            elif isinstance(node, (list, dict)):
+                pending.extend(node.values() if isinstance(node, dict) else node)
+
 
 @router.get('/options')
 async def options(request: Request):
@@ -78,8 +103,9 @@ async def save_record(resource: str, ref: str, request: Request):
     body = await request.body()
     if len(body) > 2 * 1024 * 1024: raise HTTPException(413, 'configuration_too_large')
     try:
-        import json
         value = json.loads(body)
+        if resource == 'capabilities' and isinstance(value, dict):
+            _check_schema_numbers(body, value.get('config'), ref)
         return await asyncio.to_thread(config_store().save, resource, ref, value, validate=validate_configuration,
                                        partial=request.method == 'PATCH')
     except ConfigurationError as error:

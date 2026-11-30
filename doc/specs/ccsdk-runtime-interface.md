@@ -17,6 +17,7 @@ Base URL 来自部署配置，JSON 使用 UTF-8，事件使用 SSE。runId 标�
 ## 3. Run 请求模块
 
 - 创建接口收到合法请求即返回 202，不等待文件或模型；同 runId 的同形请求返回 200，输入或归属冲突返回 409。传输重试保留原请求快照并使用新 JWT jti；重新执行使用新 runId。
+- 如果 Run 在引入完整 payload 摘要前已登记，且原请求有非空 payload，升级后重投返回 409：旧摘要不足以证明正文相同。可用已授权的 GET 查询原 Run 与成果，不要自动重跑。原请求只有文本或附件的重投不受影响。
 - 已鉴权的普通 Run 先进入实例内有界队列。同身份同会话按接收顺序执行；等待冷启动的会话不阻塞其他会话复用连接。全队列已满返回已失败的 Run 和 SSE 地址；排队预算见[配置说明](../../config/README.md#run-队列与-worker-准入)。
 - 省略或 null capabilityRef 归一为 conversation，JWT 仍须绑定该能力；空字符串拒绝。能力选择只作用于本轮，Python 不恢复前端选中值。
 - 能力目录无需鉴权，只说明已登记能力，不代表用户授权、模型/MCP 健康或模板可用；Java 按业务权限筛选。
@@ -25,9 +26,9 @@ Base URL 来自部署配置，JSON 使用 UTF-8，事件使用 SSE。runId 标�
 
 ### 3.4 业务 payload
 
-- 业务要求放 input.text，文件放 input.attachmentRefs；仅 document-writing 选择预制模板时使用 payload.templateKey，取值以部署的能力配置登记为准。其他场景省略 payload 或传 {}，不自行新增字段。
+- 业务要求放 input.text，文件放 input.attachmentRefs；document-writing 选择预制模板时使用 payload.templateKey，取值以部署的能力配置登记为准。没有约定业务参数的场景省略 payload 或传 {}，不自行新增字段。
 - 所有现有能力支持附件普通问答，复用同一只读入口和本轮输入目录。支持UTF-8文字、DOCX、PDF及PNG/JPEG/WebP，读取上限20MiB；不支持的格式明确反馈。附件不改变业务工具权限，也不作为接口最新数据。
-- 通用 JSON 校验仍可能接受未约定字段，尚无逐能力字段白名单；未拒绝不表示接口支持。大小、深度及保留字段见 [payload 字段参考](../python-api.html#business-payload)，Java 仅传允许模型读取的数据。
+- 配有 `inputSchema` 时，Python 在鉴权、幂等核对后，用归一化的 `{input:{text,attachmentRefs},payload}` 校验新请求，失败返回 HTTP 400 和安全的字段路径/规则，不登记 Run、准备附件或调用模型。相同请求重新派发时沿用冻结契约、执行模式和工作目录，并核对当次授权及凭据。未配置则仅执行通用协议检查；保留字段和既有附件限制不会因配置 Schema 而放开。见 [payload 字段参考](../python-api.html#business-payload)。
 - templateKey 不是路径、数据库名或权限参数。省略/null 不选模板，其他非空值须通过登记、启用、能力及路径校验；校验在异步准备阶段，202 不代表模板通过。其他能力传非 null 模板值同样触发校验。
 - 预制模板由 template.json 登记 DOCX、指南及来源绑定；本 Run 冻结实际资源版本。共同规则显式加载，指南仅按所选模板加载；缺失、越界或版本漂移失败，不静默省略。指标含义与 SQL 只维护在数据库包。
 - 上传模板使用 document-writing、不传 templateKey，通过附件引用及文字说明用途；purpose 仅 input/reference。Python 参考结构和样式生成新稿，不自动登记模板、生成位置地图或扩大数据权限。再次使用须重新提交授权引用。
@@ -36,7 +37,7 @@ Base URL 来自部署配置，JSON 使用 UTF-8，事件使用 SSE。runId 标�
 
 ## 4. Run 查询与控制模块
 
-- Run 查询返回公开状态、最大事件序号及稳定错误码，不返回身份和 SDK 元数据；业务会话检索只返回公开执行摘要，不代替 Java 的会话/消息存储。
+- Run 查询返回公开状态、最大事件序号及稳定错误码。配置 `outputSchema` 且成功时，只有绑定该 Run 的 GET 返回 `run.result`，为验收后的原类型 JSON（含合法的 null）。普通回答、未完成、失败或取消时省略 result；创建、取消、会话列表和 SSE 不返回该值。
 - 会话检索按 JWT 的 tenant、sub、businessSessionId 过滤，独立使用 session.read。按 createdAt/runId 倒序分页，cursor 原样传回，不能作为权限依据；分页不是数据库快照。无记录不证明 Java 会话不存在。
 - **待发送列表由前端本地管理**：按身份和业务会话隔离保存内容、能力、文件引用、顺序及暂停状态，不保存凭据；排序、编辑、移除和暂停不调用 Runtime。当前 Run 成功结束后才经 Java 授权、保存消息并创建下一 Run；失败、取消或状态不明时暂停发送，SSE 断开不表示完成。关闭页面后不继续派发，重开先核对已提交 Run；防重复提交及多标签页协调由业务前端/Java 接入。本仓库不实现浏览器待发送列表或队列管理接口。steer 和 cancel 不进入普通 Run 队列。
 - 运行中补充要求使用 `POST /internal/v1/runs/{runId}/steer`，沿用当前 Run；仅在 SDK 已接收本轮输入且仍处于执行中时接受，默认不打断在途工具，SDK 在合适的消息边界处理。需要立即停止使用 cancel，之后的新消息另建 Run。
@@ -48,17 +49,17 @@ Base URL 来自部署配置，JSON 使用 UTF-8，事件使用 SSE。runId 标�
 ## 5. SSE 事件模块
 
 - 每 Run 的 sequence 从 1 递增。afterSequence 优先于 Last-Event-ID，只补发更大的序号；消费端保存已处理游标，不能用服务端 lastSequence 跳过尚未消费事件。回放不重新执行模型。
-- message.delta 只追加新增正文；按 Run/sequence 去重。所有 payload 含 displayName，空值只隐藏状态提示，正文、文件及终态仍须处理。工具按 Run、scope、toolCallId 关联，失败不自动等于 Run 失败。
+- 普通回答用 message.delta 追加新增正文，按 Run/sequence 去重。配置 `outputSchema` 后只保留进度、工具、文件及终态等事件，不流出候选正文。首次不合格可在同一 Run 的预算内修正两次，修正时禁用工具；仍不合格以 `output_schema_invalid` 失败。所有 payload 含 displayName，空值只隐藏状态提示。工具按 Run、scope、toolCallId 关联。
 - 初始思考提示由 phase.model_starting 提供；run.started 的显示名为空。思考增量只进入私有观测，不生成公共 phase。工具 started/progress/finished 按实际事件即时发送，不因同名合并、不节流，显示间隙由消费端处理；工具结束不额外发送思考状态。显示名称及终态处理见 [API 参考](../python-api.html#events)。
 - `knowledge.sources` 与 `web.sources` 发送本轮新登记的候选出处，`payload.items` 每批最多 20 项。重复命中同一分块或同一网页 URL 时复用 `ref`。实时展示可消费这两类事件，保存完整回答只需消费成功终态。公共工具状态只提供 toolKey 和显示名，公共出处只提供归一化快照。思考、内部工具名、原始参数和结果、Prompt、内部路径、供应商标识及凭据不作为公开字段发送。
 - `kind:"knowledge"` 的 `kN` 快照包含库名、文档名、摘录和原文位置，见[知识库契约](knowledge-base-connections.md#引用与出处)。`kind:"web"` 的 `wN` 快照含 `ref`、`title`（可为空）、`url`（检索供应商提供的 HTTP(S) 链接）及可选 `pageAge`。`pageAge` 是供应商给出的页面时间线索。搜索综合摘要不会作为单个网页的逐字引文。
 - 成功终态总是携带 `run.completed.payload.retrieverResources = {"version":1,"items":[…]}`。Python 拼接本 Run 的 `message.delta`，按正文中 `[^kN]`、`[^wN]` 首次出现的顺序选取已登记快照，每个 `ref` 只保留最近一次公开的版本。句末角标只指向本轮出处，文末同名 Markdown 链接定义不能替换它；显式链接、代码示例和转义字符仍按 Markdown 解释。未知标记和未引用候选不入选。无引用时返回 `items:[]`，失败或取消时省略该字段。各能力的正文原样交付，文件仍通过 Artifact 事件交付。
-- Runtime 在同一事务提交 Run 终态、待结算的引导回执和终态事件，再按序通知 SSE；提交失败则全部回滚，不发布终态。终态满 24 小时后清理本轮 `run_events`。`runs` 保留状态索引，SDK transcript、工作区和 Artifact 沿用各自生命周期。
-- Java 接入约定：按 Run/messageId 幂等地将最终正文、完整 `retrieverResources` 与成功状态一起保存，再发送成功 `message_end`。断线按已保存的消息进度续收，游标不能越过尚未保存的正文或终态。历史出处随消息长期保存。
+- 结构化结果不解析 Markdown 出处，成功事件的 `retrieverResources.items` 恒为空数组。Runtime 在同一事务提交验收后的结果、Run 终态、待结算的引导回执和终态事件，再通知 SSE；提交失败全部回滚。终态满 24 小时后清理 `run_events`，结果随 Run 主记录保留。SDK transcript、工作区和 Artifact 沿用各自生命周期。
+- Java 接入约定：普通回答按 Run/messageId 幂等保存正文、完整 `retrieverResources` 和成功状态；结构化回答在成功后查询并保存 `run.result`，无须解析 Schema。断线按已保存的消息进度续收，游标不能越过尚未保存的正文或终态。历史出处随消息长期保存。
 - Java 每 12 小时扫描待补收消息；用户打开历史会话时也触发该会话的补收。两种触发共用上述保存逻辑。回放过期后若仅能查到 Run 状态，不能据此补写 `items:[]`；只有实际收到的成功终态才能确认回答没有引用。
 - 引导状态以 `steering.accepted`、`steering.delivered`、`steering.applied`、`steering.rejected`、`steering.unknown` 事件公开，payload 仅含 messageId、状态、稳定错误码及可信显示名。引导正文不写入 RunStore 或公共事件；SDK 对话历史由 SDK 管理。事件协议仍为 `agent-events/v1`。
 - `queued` 覆盖同会话等待、附件准备和资源等待；分派后进入 `running`，发出 `run.started` 和 `phase.model_starting`。附件未准备完成不启动模型，无附件跳过文件阶段；进度属于当前文件，文件字节不经 SSE。
-- SDK 结束后可进入 saving_files，等待已登记上传收尾；SSE EOF 不代表成功。run.completed 表示 SDK 成功，不保证全部文件 ready，文件状态须分别消费。
+- SDK 结束后可进入 saving_files，等待已登记上传收尾；SSE EOF 不代表成功。结构化 Run 须 SDK 成功且最终值通过验收才发 run.completed；文件状态须分别消费。
 
 ## 6. Artifact 模块
 

@@ -12,6 +12,8 @@ from dataclasses import dataclass, fields, is_dataclass, replace
 from enum import Enum
 import inspect
 import copy
+import hashlib
+import json
 import uuid
 from fnmatch import fnmatchcase
 import time
@@ -23,6 +25,7 @@ from typing import Any
 
 import claude_agent_sdk as _sdk
 from claude_agent_sdk._internal.query import SdkMcpBridge
+from runtime.run_schemas import RunSchemaError, compile_schema, parse_output
 from runtime.runtime_settings import RUNTIME_SETTINGS
 
 # 只开放已用真实 CLI 请求验证的模型环境；进程路径、代理和配置目录仍属启动配置。
@@ -31,19 +34,33 @@ CLIENT_HOT_ENV_KEYS = frozenset({'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN', '
 AGENT_BUILTIN_TOOLS = ('Read', 'Write', 'Edit', 'Glob', 'Grep', 'Bash', 'PowerShell', 'WebFetch')
 
 
+def _text_digest(text):
+    # 流中也可能出现超过结果限额的完整助手正文；只保存固定大小的摘要，分段编码避免复制整块。
+    digest = hashlib.sha256()
+    for start in range(0, len(text), 8192):
+        digest.update(text[start:start + 8192].encode('utf-8', 'surrogatepass'))
+    return digest.digest()
+
+
 class ClientTurnPolicy:
     """连接只预装基础工具；每轮可信装配决定规则与实际调用权限。"""
 
     def __init__(self):
         self.clear()
 
-    def bind(self, options):
+    def bind(self, options, *, output_schema=None):
+        self.clear()
         prompt = options.system_prompt
         self._context = (prompt.get('prompt' if prompt.get('type') == 'custom' else 'append', '')
                          if isinstance(prompt, dict) else str(prompt or ''))
         self._builtins = tuple(name for name in options.tools if name in AGENT_BUILTIN_TOOLS) if isinstance(options.tools, list) else ()
         self._allowed = tuple(options.allowed_tools or ())
         self._denied = tuple(options.disallowed_tools or ())
+        if output_schema is not None:
+            self._validator = compile_schema(output_schema)
+            self._context += ('\n\n本轮最终回答必须在单个文本块中写出符合以下 JSON Schema 的一个完整 JSON 值，'
+                '不加说明或 Markdown 围栏。先完成取证和文件交付；提交候选后若需修正，只能改写已有答案。\n'
+                + json.dumps(output_schema, ensure_ascii=False, separators=(',', ':'), allow_nan=False))
         self._active = True
 
     def clear(self):
@@ -51,16 +68,128 @@ class ClientTurnPolicy:
         self._allowed = self._denied = ()
         self._builtins = ()
         self._active = False
+        self._validator = None
+        self.discard_candidate()
+        self._output_failures = 0
+        self._prompt_id = None
         if getattr(self, 'budget', None): self.budget.close()
         self.budget = None
 
+    @property
+    def structured(self):
+        return self._validator is not None
+
+    def discard_candidate(self):
+        self._candidate = None
+        # 控制回调与 SDK 消息消费者属于不同 Task。steer、取消和换轮须唤醒旧回调并换代。
+        if previous := getattr(self, '_answer_complete', None):
+            previous.set()
+        self._answer_complete = asyncio.Event()
+        self._begin_answer(None)
+
+    def _begin_answer(self, message_id):
+        self._answer_id = message_id
+        self._text_blocks = 0
+        self._answer_digest = None
+        self._end_reason = None
+        self._answer_complete.clear()
+
+    def observe_answer(self, message):
+        """按主模型消息 ID 识别完整 SDK 文本块。流事件仅标记响应边界，不用增量拼接正文。"""
+        if message.parent_tool_use_id:
+            return
+        if message.kind == 'stream':
+            event = message.data.get('event') or {}
+            if event.get('type') == 'message_start':
+                self._begin_answer((event.get('message') or {}).get('id'))
+            elif event.get('type') == 'message_delta':
+                if reason := (event.get('delta') or {}).get('stop_reason'):
+                    self._end_reason = reason
+            elif event.get('type') == 'message_stop' and self._end_reason in ('end_turn', 'stop_sequence'):
+                self._answer_complete.set()
+            return
+        if message.kind != 'assistant':
+            return
+        message_id = message.data.get('message_id')
+        if message_id != self._answer_id:
+            self._begin_answer(message_id)
+        for block in message.data.get('content') or []:
+            if not isinstance(block, dict) or block.get('type') != 'text':
+                continue
+            text = block.get('text')
+            if isinstance(text, str) and text:
+                self._text_blocks = min(2, self._text_blocks + 1)
+                self._answer_digest = _text_digest(text) if self._text_blocks == 1 else None
+
+    def cancel(self):
+        self._active = False
+        self.discard_candidate()
+
     async def context(self, input, tool_use_id, context):
+        if not input.get('parent_tool_use_id') and not input.get('agent_id'):
+            # steer 可以在同一 Run 开启另一段 SDK 响应；不得沿用先前 Stop 的候选或重置修正预算。
+            self.discard_candidate()
+            self._prompt_id = input.get('prompt_id')
         return {'hookSpecificOutput': {'hookEventName': 'UserPromptSubmit',
             'additionalContext': '以下为可信服务端选定的本轮执行规则，替代历史轮次的能力规则。\n' + self._context}}
 
+    async def stop(self, input, tool_use_id, context):
+        if (not self._active or not self.structured or self._output_failures > 2 or
+                (self.budget is not None and self.budget.reason) or
+                # CLI 为主 Agent 的非工具 Hook 也传回调 UUID；作用域只看事件及父/代理字段。
+                input.get('hook_event_name') != 'Stop' or
+                input.get('parent_tool_use_id') or input.get('agent_id') or
+                (self._prompt_id is not None and self._prompt_id != input.get('prompt_id'))):
+            return {}
+        self._candidate = None
+        text = input.get('last_assistant_message')
+        if input.get('session_id'):
+            # SDK 的控制通道可能先到。等待数据通道消费本次自然结束标记，工具响应不能放行。
+            complete = self._answer_complete
+            try:
+                async with asyncio.timeout(RUNTIME_SETTINGS.timeouts.worker_control_ms / 1000):
+                    await complete.wait()
+            except TimeoutError:
+                return {}  # 无法确认完整主消息，不认证候选。
+            if complete is not self._answer_complete or not self._active or self.budget is not None and self.budget.reason:
+                return {}
+        try:
+            # CLI 的 Stop 与 Result 都可能仅携带同一模型消息的最后一块，不能拿它代表完整回答。
+            if self._text_blocks > 1:
+                raise RunSchemaError('', 'singleTextBlock')
+            self._candidate = (text, parse_output(self._validator, text), self._answer_id)
+        except RunSchemaError as error:
+            self._output_failures += 1
+            if self._output_failures <= 2:
+                self._begin_answer(None)  # 下一次 Stop 须等待新响应，不复用已消费的结束标记。
+                return {'decision': 'block', 'reason': f'最终 JSON 不符合本轮契约：路径 {error.path or "(根)"}，'
+                    f'规则 {error.rule}。仅改写已有答案，不调用工具，在一个文本块中直接返回完整 JSON 值。'}
+            # CLI 仍可能报告 success；不再发起模型调用，本轮保持无候选直到结束。
+        return {}
+
+    def output_result(self, message):
+        """SDK 的正常主响应必须对应本轮 Stop 验收的原文，不能仅凭 success 或重解析回执放行。"""
+        candidate, self._candidate = self._candidate, None
+        data = message.data
+        if (data.get('subtype') in ('error_max_turns', 'error_max_budget_usd') or
+                data.get('terminal_reason') in ('max_turns', 'max_budget_usd')):
+            return {'ok': False, 'code': 'execution_budget_exceeded', 'message': 'SDK 执行预算耗尽'}
+        if (data.get('subtype') != 'success' or data.get('is_error') is not False
+                or data.get('terminal_reason') not in (None, 'completed')
+                or data.get('stop_reason') not in (None, 'end_turn', 'stop_sequence')):
+            return {'ok': False, 'code': 'sdk_execution_error', 'message': 'SDK 未正常完成本轮执行'}
+        origin = data.get('origin')
+        # Stop 控制回调可先于 Worker 消费助手消息；Result 时必须从最终主消息独立确认单块原文。
+        if (self._active and candidate is not None and candidate[0] == data.get('result')
+                and self._answer_id and candidate[2] in (None, self._answer_id)
+                and self._text_blocks == 1 and self._answer_digest == _text_digest(candidate[0])
+                and not message.parent_tool_use_id and (origin is None or isinstance(origin, dict) and origin.get('kind') == 'human')):
+            return {'structuredResult': candidate[1]}
+        return {'ok': False, 'code': 'output_schema_invalid', 'message': '最终结果未通过本轮输出契约'}
+
     async def authorize(self, input, tool_use_id, context):
         name = str(input.get('tool_name') or '')
-        allowed = self._active and not any(fnmatchcase(name, item) for item in self._denied)
+        allowed = self._active and not self._output_failures and not any(fnmatchcase(name, item) for item in self._denied)
         if name.startswith('mcp__'):
             allowed = allowed and any(fnmatchcase(name, item) for item in self._allowed)
         else:
@@ -83,6 +212,7 @@ class ClientTurnPolicy:
         return {'PostToolUse': [_sdk.HookMatcher(hooks=[self.tool_finished])],
                 'PostToolUseFailure': [_sdk.HookMatcher(hooks=[self.tool_finished])],
                 'UserPromptSubmit': [_sdk.HookMatcher(hooks=[self.context])],
+                'Stop': [_sdk.HookMatcher(hooks=[self.stop])],
                 'PreToolUse': [_sdk.HookMatcher(hooks=[self.authorize])]}
 
 

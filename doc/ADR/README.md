@@ -30,7 +30,7 @@
 | [038](038-customer-nacos-configuration.md) | 单客户配置归入 Nacos | 已替代 | 由039改为 MySQL 单源配置；身份与数据范围约束继续有效 |
 | [039](039-mysql-runtime-configuration.md) | MySQL 单源配置、逐 Run 更新 | 已采纳 | Python 管理与装配已接入；真实生产授权仍独立验收 |
 | [040](040-knowledge-base-integration.md) | 知识库按用途接入、供应商差异收进适配器 | 已采纳 | Python Runtime 已实现；59 表已改为 `runtime_*`；Java 消息/前端及真实 WeKnora 检索验收仍待完成 |
-| [041](041-optional-run-schemas.md) | Run 可选输入与输出 Schema | 提议 | SDK 结束前修正已用本地模型桩验证；Runtime 配置、存储和业务链路待实现 |
+| [041](041-optional-run-schemas.md) | Run 可选输入与输出 Schema | 已采纳 | Python 保存、校验、修正及结果查询已接入；无模板撰写通过本地回归，未部署 |
 
 ## 已移除的正文
 

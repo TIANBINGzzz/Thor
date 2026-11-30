@@ -9,6 +9,7 @@ from sqlalchemy import (Boolean, Column, ForeignKey, Index, Integer, JSON, MetaD
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from runtime.config_fields import (SETTING_SECTIONS, SETTING_SECRET_KEYS, ConfigurationError,
                                    ConfigurationNotFound, knowledge_purpose_refs)
+from runtime.run_schemas import RUN_SCHEMA_FIELDS
 
 metadata = MetaData()
 
@@ -138,13 +139,14 @@ DOCUMENT_FIELDS = {'capabilities': 'config', 'mcp_servers': 'config', 'knowledge
 OBJECT_FIELDS = {'headers', 'secrets', 'credentials', 'config', 'value'}
 
 
-def merge_document(old, patch):
+def merge_document(old, patch, *, replace_fields=()):
     result = dict(old) if isinstance(old, dict) else {}
     for key, value in patch.items():
         if value is None:
             result.pop(key, None)
         else:
-            result[key] = merge_document(result.get(key), value) if isinstance(value, dict) else value
+            result[key] = (merge_document(result.get(key), value)
+                           if isinstance(value, dict) and key not in replace_fields else value)
     return result
 
 
@@ -360,7 +362,9 @@ class ConfigStore:
                 if partial and old is None: raise ConfigurationNotFound(ref)
                 document = DOCUMENT_FIELDS.get(resource)
                 if partial and document in value:
-                    value[document] = merge_document(old[document], value[document])
+                    # Schema 是完整契约，不能合并旧字段或把 const/default 的 null 当作删除。
+                    value[document] = merge_document(old[document], value[document],
+                        replace_fields=RUN_SCHEMA_FIELDS if resource == 'capabilities' else ())
                 if resource == 'capabilities' and 'config' in value:
                     refs = knowledge_purpose_refs(ref, value['config'])
                     if refs:

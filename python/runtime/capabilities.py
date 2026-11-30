@@ -7,6 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from runtime.asset_registry import ENTRY_NAME, validate_refs
+from runtime.run_schemas import RUN_SCHEMA_FIELDS, RunSchemaError, compile_schema
 from runtime.tool_registry import TOOL_CATALOG, validate_tool_provider
 
 CAPABILITIES_ROOT = Path(__file__).resolve().parents[1] / 'capability_packs'
@@ -71,11 +72,23 @@ def _validate_runtime(value, label: str = 'runtime') -> dict:
     return value
 
 
+def validate_run_schemas(ref, config) -> None:
+    """配置错误定位到契约字段，不把非法声明中的字面值写入管理响应。"""
+    from runtime.config_fields import ConfigurationError
+    for key in RUN_SCHEMA_FIELDS:
+        if key in config:
+            try:
+                compile_schema(config[key])
+            except RunSchemaError:
+                raise ConfigurationError('capabilities', ref, 'config.' + key, 'run_schema_invalid') from None
+
+
 def _validate_manifest(directory: Path, manifest: dict, *, body, skills) -> dict:
     """校验 Capability manifest，并补齐 Runtime 使用的统一字段。"""
     allowed = {'ref', 'title', 'description', 'supportsAttachments', 'skillRefs',
                'toolRefs', 'requiredToolRefs', 'runtime', 'execution', 'data', 'templates',
-               'instructionRefs', 'instructions', 'requiredSkillRefs', 'params', 'operationRefs', 'auth'}
+               'instructionRefs', 'instructions', 'requiredSkillRefs', 'params', 'operationRefs', 'auth',
+               *RUN_SCHEMA_FIELDS}
     if set(manifest) - allowed or manifest.get('ref') != directory.name:
         raise RuntimeError('能力 manifest 字段或名称无效')
     for field in ('ref', 'title', 'description'):
@@ -83,6 +96,7 @@ def _validate_manifest(directory: Path, manifest: dict, *, body, skills) -> dict
             raise RuntimeError('能力 manifest 元数据缺失')
     if not ENTRY_NAME.fullmatch(manifest['ref']) or type(manifest.get('supportsAttachments', False)) is not bool:
         raise RuntimeError('能力 manifest 标识或附件配置无效')
+    validate_run_schemas(manifest['ref'], manifest)
     auth = manifest.get('auth', {'required': False})
     if not isinstance(auth, dict) or set(auth) != {'required'} or type(auth.get('required')) is not bool:
         raise RuntimeError('能力业务凭据规则无效')

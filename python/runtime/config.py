@@ -359,7 +359,8 @@ def build_options(payload: dict[str, Any], data_services=None, artifact_sink=Non
         cwd=payload.get("cwd") or Path.cwd(),
         resume=payload.get("resume"),
         max_turns=payload.get("max_turns") or runtime.get("max_turns") or RUNTIME_SETTINGS.limits.max_turns,
-        include_partial_messages=bool(payload.get("include_partial_messages")),
+        # 结构化修正与初次回答共用模型调用/Token 预算，须接收 SDK 用量增量。
+        include_partial_messages=bool(payload.get("include_partial_messages")) or entry.get('outputSchema') is not None,
         # 文档核验读取页面图片会产生较大的JSONL消息，默认1MiB会在发布前中断。
         max_buffer_size=RUNTIME_SETTINGS.limits.sdk_buffer_bytes,
         setting_sources=[] if restricted_tools else ["project", "local"],
@@ -381,7 +382,7 @@ def build_options(payload: dict[str, Any], data_services=None, artifact_sink=Non
     )
     if turn_policy is not None:
         # query 的历史也可被 Client 恢复，首轮快照只能保存共同底座。
-        turn_policy.bind(options)
+        turn_policy.bind(options, output_schema=entry.get('outputSchema'))
         options.system_prompt = _shared_system_prompt(runtime)
         options.hooks = turn_policy.hooks()
     return options
@@ -390,9 +391,6 @@ def build_options(payload: dict[str, Any], data_services=None, artifact_sink=Non
 def _client_connection_values(payload):
     """仅包含 SDK 连接后无法可靠热更新的选项。秘密值只参与内存哈希。"""
     runtime = payload['_client_runtime'] if '_client_runtime' in payload else prepare_capability_assets(payload)['runtime']
-    entry = ((payload.get('_execution_entry') or {}).get('capability')
-             or (payload.get('_capability_assets') or {}).get('capability')
-             or capability_entry(resolve_capability(payload.get('capability_ref')).directory))
     effective = dict(os.environ)
     environment = agent_environment(effective)
     environment = {key: value for key, value in environment.items() if key not in CLIENT_HOT_ENV_KEYS}

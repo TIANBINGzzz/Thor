@@ -35,6 +35,7 @@
 - `config_store.py` 从 MySQL 一次一致性读取，`configuration.py` 装配当轮能力、Skill、模型、数据库、MCP 和预算；`config_api.py` 通过独立管理鉴权保存即生效。`capabilities.py` 只按 MySQL 返回启用的公开目录；本地包目录不产生公开能力。`prompt_assembly.py` 统一加载数据库正文与部署的公共规则、模板/工具知识。按需 Skill 写入本轮工作区，必载 Skill 注入全文。配置固定到 Run 结束，下一 Run 重新读取；不设置发布表、版本仓库或本地 fallback。`python/export_capability_snapshot.py` 只读 MySQL 并生成本地审阅快照，Runtime 不读取快照。
 - `.claude/tools/<名称>/tool.json` 集中声明分类、操作 Schema、实现契约和显示规则；远端 MCP 连接及凭据规则来自 MySQL。`tool_catalog.py` 校验元数据，`tool_registry.py` 登记可信 Provider；`mcp_providers.py` 通用装配 HTTP/stdio MCP，进程内工具留在 `python/tools/`。MCP operation 从 Agent 视角就是 Tool；Service 仅在需要复用状态或实现时设立，不要求一一对应。动态操作和外部 MCP 只声明 namespace，不伪造静态 schema。
 - 源码能力可用 `operationRefs` 选择同名代码包的业务动作；目录发现只读静态声明，Worker 经 `capability_packs/registry.py` 加载代码，`capability_operations.py` 校验输入输出并适配为 `capability_ops` MCP Tool。操作复用本轮数据、文档及成果 Service，使用数据不必向模型开放通用数据 Tool；不为业务场景新建 Provider。
+- 能力配置可独立约束整次 Run 的输入和最终结果。`run_schemas.py` 供管理保存、Run 入口及 Worker 共用；Worker 负责引导格式修正，Runtime 验收后将结果与终态一同保存，仅通过已授权的单 Run 查询交付。见 [ADR-041](doc/ADR/041-optional-run-schemas.md)。
 - 数据资产按库集中；`data_services.py` 为每 Run 绑定来源、规则和私有配置，查询及分页复用同 Run 结果。
 - 文稿自主规划、取证、编辑及核验；OfficeCLI 原生 MCP 编辑，`office_mcp.py` 仅统一模型可见工具说明并原样转发调用；LibreOffice 更新字段/导出 PDF，渲染结果复用 PDFium 返回分页文字及图片供核验。图表作为 Mermaid 正文交付。
 - `artifact_delivery.py` 自动上传发布快照并保存文件状态；`file_download.py` 仅从平台文件服务准备附件；`bootstrap.py` 在入口导入前通过 `application_config.py` 校验完整启动 YAML，再连接 MySQL；`deployment_config.py` 校验启动设置并按 Run 绑定配置、解析选定引用，文件/MCP 边界各自校验注入结果。Java 按 artifactId/fileId 关联业务消息和下载权限，不解析模型链接判断交付。

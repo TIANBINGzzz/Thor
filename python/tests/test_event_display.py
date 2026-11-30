@@ -89,6 +89,7 @@ class EventDisplayTests(unittest.TestCase):
             'sdk_connection_timeout': '模型服务连接超时', 'sdk_connection_error': '模型服务连接失败',
             'worker_exited': '处理进程意外退出', 'worker_send_timeout': '处理进程通信超时',
             'sdk_configuration_error': '模型服务配置', 'sdk_execution_error': '模型执行失败',
+            'output_schema_invalid': '要求的格式',
             'file_download_timeout': '附件下载超时', 'file_download_failed': '附件下载失败',
             'file_access_denied': '附件访问被拒绝', 'file_validation_failed': '附件校验失败',
             'file_download_configuration_error': '附件服务配置', 'file_download_unavailable': '附件服务不可用',

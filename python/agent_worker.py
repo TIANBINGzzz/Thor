@@ -292,6 +292,20 @@ def message_events(message: Any, streaming: dict[str, str]) -> list[dict[str, An
     return []
 
 
+def _run_message_events(message, streaming, policy, mcp_errors):
+    """两种 Worker 共用同一交付口：正文只属于自由回答；结构化结果须由本轮 Stop 验收。"""
+    normalized = normalize_message(message)
+    if policy is not None and policy.structured:
+        policy.observe_answer(normalized)
+    for event in message_events(normalized, streaming):
+        if policy is not None and policy.structured:
+            if event['type'] == 'text':
+                continue
+            if event['type'] == 'result':
+                event.update(policy.output_result(normalized))
+        yield mcp_result_event(event, mcp_errors)
+
+
 @dataclass
 class ClientResponse:
     """取消仍须读到 Result；此结果只在响应安全结束后返回。"""
@@ -350,6 +364,7 @@ async def _receive_client_response(
     timing: Timing | None = None,
     tool_scope: SDKToolScope | None = None,
     budget: RunBudget | None = None,
+    policy: ClientTurnPolicy | None = None,
 ) -> ClientResponse:
     """接收 Client、当前命令、流状态和控制队列，输出回复事件并返回最后的 SDK 会话标识。
 
@@ -388,6 +403,8 @@ async def _receive_client_response(
                         response.cancelled = True
                         response.stop_deadline = min(deadline or float('inf'),
                             time.monotonic() + RUNTIME_SETTINGS.timeouts.worker_control_ms / 1000)
+                        if policy is not None:
+                            policy.cancel()
                         if tool_scope is not None:
                             tool_scope.stop(cancel=True)
                         # Result 与取消同时到达时，包装层可能已进入 READY，无须再中断。
@@ -409,6 +426,8 @@ async def _receive_client_response(
                             emit({**ack, 'status': 'rejected', 'code': 'invalid_steering'})
                         else:
                             try:
+                                if policy is not None:
+                                    policy.discard_candidate()
                                 await client.steer(steering.text, steering.message_id,
                                     session_id=str(command.get('session_id') or 'default'))
                             except BaseException:
@@ -433,12 +452,12 @@ async def _receive_client_response(
                     timing.mark('first_message')
                 if normalized.session_id:
                     response.session_id = normalized.session_id
-                for event in ([] if response.cancelled else message_events(normalized, streaming)):
+                for event in ([] if response.cancelled else _run_message_events(normalized, streaming, policy, mcp_errors)):
                     if timing is not None and event.get('type') in {'text', 'thinking'} and isinstance(event.get('text'), str) and event['text'].strip():
                         stage = 'first_' + event['type']
                         timing.mark(stage)
-                    event = mcp_result_event(event, mcp_errors)
-                    (chart_delivery.emit if chart_delivery else emit)(event)
+                    # ChartDelivery 会补发 Mermaid 正文；固定 JSON 输出没有这个交付面。
+                    (chart_delivery.emit if chart_delivery and not (policy and policy.structured) else emit)(event)
                 if normalized.kind == "result":
                     response.close_requested |= not getattr(client, 'reusable', True)
                     completed = True
@@ -584,7 +603,7 @@ async def run_client(initial: dict[str, Any]) -> None:
                             chart_sink=lambda value: chart_delivery.record(value) if tool_scope.active else None,
                             source_sink=lambda event: emit(event) if tool_scope.active else None,
                             mcp_error_sink=lambda detail=None: mcp_errors.append(detail or {'stage': 'mcp_tool'}), tool_services=tool_services)
-                    policy.bind(options)
+                    policy.bind(options, output_schema=assets.get('capability', {}).get('outputSchema'))
                     policy.budget = RunBudget(assets.get('runtime', {}))
                     timing.mark('bound')
                     with isolated_sdk_environment():
@@ -599,7 +618,7 @@ async def run_client(initial: dict[str, Any]) -> None:
                         emit({'type': 'client_input_ready', 'run_id': run_id})
                         response = await _receive_client_response(
                             client, command, streaming, command_queue, deadline,
-                            chart_delivery, mcp_errors, timing, tool_scope, policy.budget,
+                            chart_delivery, mcp_errors, timing, tool_scope, policy.budget, policy,
                         )
                 outcome = {"type": "client_run_cancelled" if response.cancelled else "client_run_completed",
                            "run_id": run_id, "session_id": response.session_id}
@@ -656,14 +675,14 @@ async def run_client(initial: dict[str, Any]) -> None:
 
 def mcp_result_event(event, failures):
     """上游失败保留失败终态，并与 SDK 本身的执行异常区分。"""
-    if event.get('type') == 'result' and failures:
+    if event.get('type') == 'result' and failures and event.get('code') != 'execution_budget_exceeded':
         summary = []
         for failure in failures[:8]:
             if not isinstance(failure, dict):
                 failure = {'stage': 'mcp_tool'}
             summary.append({key: failure[key] for key in ('stage', 'operation', 'failureKind')
                             if isinstance(failure.get(key), str)})
-        return {**event, 'ok': False, 'code': 'upstream_service_error',
+        return {**{k: v for k, v in event.items() if k != 'structuredResult'}, 'ok': False, 'code': 'upstream_service_error',
                 'message': '上游服务调用失败', 'failureSummary': summary}
     return event
 
@@ -687,7 +706,8 @@ async def run(payload: dict[str, Any]) -> None:
     policy = ClientTurnPolicy()
     primary_error = None
     try:
-        tool_services = ToolServices(prepare_capability_assets(payload), payload.get('credentials'))
+        assets = prepare_capability_assets(payload)
+        tool_services = ToolServices(assets, payload.get('credentials'))
         prompt = payload['prompt']
         if data_services:
             await data_services.bind(payload)
@@ -702,18 +722,26 @@ async def run(payload: dict[str, Any]) -> None:
                                     source_sink=lambda event: emit(event) if tool_scope.active else None,
                                     mcp_error_sink=lambda detail=None: mcp_errors.append(detail or {'stage': 'mcp_tool'}), tool_services=tool_services,
                                     turn_policy=policy)
-        policy.budget = RunBudget(prepare_capability_assets(payload).get('runtime', {}))
+        policy.budget = RunBudget(assets.get('runtime', {}))
         timing.mark('bound')
+        pending_result = None
         with isolated_sdk_environment():
             timing.mark('query_begin')
             async for message in policy.budget.watch(stream_query(prompt, options, timeout_ms=timeout_ms)):
                 timing.mark('first_message')
-                for event in message_events(message, streaming):
+                for event in _run_message_events(message, streaming, policy, mcp_errors):
                     if event.get('type') in {'text', 'thinking'} and isinstance(event.get('text'), str) and event['text'].strip():
                         stage = 'first_' + event['type']
                         timing.mark(stage)
-                    event = mcp_result_event(event, mcp_errors)
-                    chart_delivery.emit(event)
+                    if policy.structured and event['type'] == 'result':
+                        # Query 可能提前结束或给出多个 Result；等 SDK 流正常关闭才交付唯一终态。
+                        pending_result = event if pending_result is None else {
+                            'type': 'result', 'ok': False, 'code': 'output_schema_invalid', 'message': 'SDK 最终回执不唯一'}
+                    else:
+                        (emit if policy.structured else chart_delivery.emit)(event)
+        if policy.structured:
+            emit(pending_result or {'type': 'result', 'ok': False, 'code': 'output_schema_invalid',
+                                    'message': 'SDK 未提供最终回执'})
     except BaseException as error:
         primary_error = error
         raise

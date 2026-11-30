@@ -79,6 +79,7 @@ FAILURE_MESSAGES = {
     'sdk_configuration_error': '模型服务配置无效，请联系管理员检查配置。',
     'configuration_error': '执行配置不完整或无效，请联系管理员检查配置。',
     'sdk_execution_error': '模型执行失败，本次回答未完成，请重试；持续失败请联系管理员。',
+    'output_schema_invalid': '本次回答未能生成要求的格式，请重试；持续失败请联系管理员检查输出约定。',
     'sdk_error': '模型服务异常，本次回答未完成，请重试；持续失败请联系管理员。',
     'sdk_cleanup_error': '模型会话收尾失败，本次处理未能正常结束，请重试；持续失败请联系管理员。',
     'session_actor_closed': '处理会话已关闭，请重新发起请求。',

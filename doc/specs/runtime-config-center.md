@@ -24,6 +24,10 @@ flowchart LR
 
 管理 JWT 使用 `settings/security` 的 `secrets.configurationJwtSecret`，HS256，aud=ccsdk-config，scope=configuration.manage，iss 与 `value.runtimeJwtIssuer` 一致，包含 sub/iat/exp，最长 300 秒。拒绝浏览器 Origin，第三方可信后端负责签发和授权。管理读取脱敏，`configured_secrets` 表示是否配置；PUT/PATCH 的秘密字段传 null 保留原值。
 
+能力的 `config.inputSchema`、`config.outputSchema` 分别约束 Run 输入和最终 JSON；两项均可省略，模板也可独立省略。每项是 JSON Schema Draft 2020-12 对象（`{}` 也表示启用），只允许本地引用，`format: date` 检查日历日期。每份 Schema 和最终 JSON 各限 32 KiB UTF-8、16 层嵌套；输入沿用请求协议已有容量限制。PATCH 对这两个键不做递归合并：省略保留、对象整份替换、外层 null 清除，Schema 内的 null 原样保留；PUT 省略即不配置。非法 Schema 整笔拒绝。见[可复制的撰写配置](../python-api.html#run-schema-config)和[执行语义](ccsdk-runtime-interface.md#34-业务-payload)。
+
+契约按 JSON 的十进制数值校验（例如 0.3 是 0.1 的倍数）。整数不经浮点转换；带小数点或指数的字面量须能经 Runtime 的 JSON 解析、传输和保存保留同一数值，否则报 `numberPrecision`，不静默舍入。需要交付任意精度小数时可将该字段约定为字符串。
+
 GET /internal/config/v1/models 支持 connection_ref、enabled 过滤，按 sort_order、ref 排序；同连接的 model_name 唯一。GET /internal/config/v1/options 返回 models、tools、skills、mcp_servers、database_connections、knowledge_connections、knowledge_purposes、knowledge_libraries 选项；只列启用资源，模型还要求连接启用。内部 Service 可通过 MCP 资源接口管理连接，但不能作为通用 Tool 或 MCP 关联选择。模型下拉属于管理端，普通 Run 仍只能提交 Capability。
 
 基础设置按 `runtime/files/images/security` 四组各存一行，每行用 `value` 保存 JSON、`secrets` 保存加密内容。能力的 `config.runtime` 存推理与预算，`config.attachments` 存输入限制。能力专属参数归 `config.params`，由同名代码包声明允许的键，校园查询的 `max_calls` 和 `minimum_schools` 同时用于提示词、工具 Schema 和执行校验。撰写用 `config.templates` 保存模板 key 数组；例如 `["szpt-midterm"]`。模板路径、文档与数据来源由服务端登记和校验。

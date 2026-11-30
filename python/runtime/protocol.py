@@ -28,7 +28,8 @@ def _payload(value: Any) -> dict[str, Any]:
     data = _object(value, "payload")
     reserved = {"credentials", "platformbearer", "authorization", "token", "apikey", "secret",
                 "tenantid", "userid", "workflowref", "skill", "skills", "agent", "agents",
-                "model", "tools", "mcp", "mcpservers", "mcps", "cwd", "workspace", "permissions"}
+                "model", "tools", "mcp", "mcpservers", "mcps", "cwd", "workspace", "permissions",
+                "inputschema", "outputschema"}
 
     def check(item: Any, depth: int) -> None:
         """递归校验业务值的深度、保留字段和 JSON 类型，拒绝非法输入。"""
