@@ -10,7 +10,7 @@ MySQL 是可编辑配置的唯一来源。启动 YAML 只保存配置库引导�
 | `runtime_capability` | 基本信息、提示词、`model_ref` 和 `config`。后者保存推理设置、单 Run 预算、Tool 选择、附件规则及能力专属参数和模板名单 | 下一 Run，包括已有会话续聊 |
 | `runtime_skill` | 可复用说明、正文、文本资源及依赖 Tool | 下一 Run |
 | `runtime_model` | 模型目录：连接引用、模型名、显示名、启停、排序及支持的推理选项 | 下一 Run |
-| `runtime_model_connection` | 服务地址、Anthropic 协议、API Key、协议扩展参数 | 下一 Run |
+| `runtime_model_connection` | 模型服务地址、API Key 和扩展参数，供 SDK 模型或能力包引用 | 下一 Run |
 | `runtime_database_connection` | 类型、地址、端口、库名、账号、密码、TLS、访问范围、查询限额 | 下一 Run |
 | `runtime_mcp_server` | HTTP 地址、静态 Header、业务 Token 注入规则、连接参数 | 下一 Run |
 | 三张 `runtime_capability_*` 关联表 | Skill 顺序/必载、数据源必需性、MCP 及工具白名单 | 下一 Run |
@@ -28,7 +28,9 @@ MySQL 是可编辑配置的唯一来源。启动 YAML 只保存配置库引导�
 
 数据库 `tenant_ids` 默认只允许 `self`，每轮从 Java 已认证后透传的业务 Token 解析；额外测试范围遵循 [REQ-001](../doc/specs/engineering-requirements.md#req-001业务-token-透传与按-mcp-注入)。发现连接不授予能力或数据权限，TLS 显式配置，不自动降级。业务数据库 CA/SQLite 相对路径以 config 目录为基准，配置库 CA 同样按 config 目录解析。
 
-模型连接使用 SDK 所需的 Anthropic 协议；兼容服务可切换地址与密钥。能力用 `model_ref` 选择目录，用 `config.runtime` 设置推理参数。目录的 `thinking_modes`、`effort_options` 为支持的选项数组，null 表示尚未声明，空数组表示不接受显式选项；管理保存检查已声明范围。图像模型单独配在 `images` 行。
+能力用 `model_ref` 选择兼容 Anthropic 协议的 SDK 模型，用 `config.runtime` 设置推理参数。目录的 `thinking_modes`、`effort_options` 为支持的选项数组，null 表示尚未声明，空数组表示不接受显式选项；管理保存检查已声明范围。图像模型单独配在 `images` 行。
+
+视频能力包通过静态 `modelConnectionRef` 引用 `yyapi-video`。仅装配该能力的 Operation 时，Worker 才收到这条连接的地址与密钥。视频模型名和文件字节上限来自该能力的 `config.params`。
 
 Worker 仅接收当轮模型、预算、所需数据库和 MCP 配置，不接收配置库密码、根密钥及控制面 JWT 密钥；SDK 环境不接收数据库秘密。Run JWT、管理 JWT、观测 JWT 和业务 Token 各自独立。可信 Worker 不构成生产 OS 沙箱。
 

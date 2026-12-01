@@ -28,7 +28,7 @@ class CampusTests(unittest.IsolatedAsyncioTestCase):
         from runtime.capability_operations import build_operation_server
 
         entry = capability_entry(CAPABILITIES['campus-brain-query'].directory)
-        with patch('runtime.capability_operations.create_sdk_mcp_server',
+        with patch('runtime.claude_sdk.create_sdk_mcp_server',
                    side_effect=lambda name, **kwargs: kwargs):
             _, server, _ = build_operation_server(entry, {
                 'run_id': 'campus-test-run',

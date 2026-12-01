@@ -4,7 +4,7 @@
 
 ## 1. System purpose
 
-供 Java 调用的 Python Claude Agent SDK Runtime，执行对话、问数、图表、图像及文档撰写能力。
+供 Java 调用的 Python Claude Agent SDK Runtime，执行对话、问数、图表、图像生成、视频生成及文档撰写能力。
 
 ## 2. System context
 

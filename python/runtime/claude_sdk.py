@@ -752,7 +752,8 @@ class ClaudeSDKClient:
                         if name in servers and config == servers[name]}
 
             def wire(configs):
-                return {name: {'type': 'sdk', 'name': name} if config.get('type') == 'sdk' else config
+                # Python 实例留在 Worker，CLI 同时需要本轮长工具的超时预算。
+                return {name: {k: v for k, v in config.items() if k != 'instance'} if config.get('type') == 'sdk' else config
                         for name, config in configs.items()}
 
             async def send(configs):

@@ -14,11 +14,11 @@ def settings_document(rows):
             if (ref != 'files' or item['value']) and (ref != 'images' or item['value'].get('enabled', True) is not False)}
 
 
-def service_refs_for(row):
+def operation_pack_for(row):
     if not row['config'].get('operationRefs'):
-        return ()
+        return None
     from capability_packs.registry import read_pack_manifest
-    return tuple(read_pack_manifest(row['ref']).services)
+    return read_pack_manifest(row['ref'])
 
 
 def database_document(item):
@@ -60,6 +60,13 @@ def deployment_document(rows, capability_ref='conversation', *, allow_disabled=F
     model = rows['model_connections'][selected['connection_ref']]
     if not model['enabled'] and not allow_disabled: raise ValueError('model_connection_disabled')
     document['model'] = {'baseUrl':model['base_url'], 'apiKey':model['api_key'], 'parameters':model['parameters']}
+    pack = operation_pack_for(capability)
+    if pack and pack.model_connection_ref:
+        # 单独装配业务 Operation 的供应商连接，SDK 对话模型继续使用 model_ref。
+        upstream = rows['model_connections'].get(pack.model_connection_ref)
+        if upstream is None or not upstream['enabled']:
+            raise ConfigurationError('capabilities', capability_ref, 'config.operationRefs', 'operation_connection_unavailable')
+        document['operationConnection'] = {'baseUrl': upstream['base_url'], 'apiKey': upstream['api_key']}
     name = selected['model_name']
     document['runtime']['models'] = {'default':name, 'available':[name],
                                     'sdk':{key:name for key in ('haiku','sonnet','opus','subagent')}}
@@ -77,7 +84,7 @@ def deployment_document(rows, capability_ref='conversation', *, allow_disabled=F
     document['_mcp_catalog'] = {}
     # 内部 Service 是依赖，不会因此作为 Agent Tool 挂载。
     mcp_refs = [binding['ref'] for binding in capability['mcps']]
-    for ref in dict.fromkeys([*mcp_refs, *service_refs_for(capability)]):
+    for ref in dict.fromkeys([*mcp_refs, *(pack.services if pack else ())]):
         item = rows['mcp_servers'].get(ref)
         if item is None or not item['enabled']:
             raise ValueError('mcp_server_disabled')

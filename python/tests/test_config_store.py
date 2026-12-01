@@ -63,6 +63,28 @@ class ConfigStoreTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.store.delete('model_connections', 'primary')
 
+    def test_video_provider_connection_is_scoped_and_cannot_be_removed_while_in_use(self):
+        from runtime.config_fields import ConfigurationError, ConfigurationNotFound
+        ref, provider = 'video-generation', 'yyapi-video'
+        cap = self.store.get('capabilities', 'conversation')
+        cap.update(ref=ref, supports_attachments=False)
+        cap['config'].update(operationRefs=['generate_video'], params={'model': 'video', 'max_bytes': 4096})
+        with self.assertRaisesRegex(ConfigurationError, 'config_reference_missing'):
+            self.store.save('capabilities', ref, cap)
+        with self.assertRaises(ConfigurationNotFound):
+            self.store.get('capabilities', ref)
+
+        self.store.save('model_connections', provider, {
+            'name': '视频', 'base_url': 'https://video.test/v1', 'api_key': 'test-video',
+            'parameters': {}, 'enabled': True})
+        self.store.save('capabilities', ref, cap)
+        self.assertEqual(set(self.store.load(ref)['model_connections']), {'primary', provider})
+        self.assertEqual(set(self.store.load('conversation')['model_connections']), {'primary'})
+        with self.assertRaisesRegex(ValueError, 'config_in_use'):
+            self.store.delete('model_connections', provider)
+        self.store.delete('capabilities', ref)
+        self.store.delete('model_connections', provider)
+
     def test_internal_service_reference_prevents_mcp_deletion(self):
         self.store.save('mcp_servers','campus',{'name':'Campus','url':'https://campus.test',
             'headers':{},'config':{'auth': {'mode': 'argument', 'target': 'user_context_token'}},'enabled':True})

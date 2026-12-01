@@ -1,0 +1,67 @@
+{
+  "ref": "video-generation",
+  "modelConnectionRef": "yyapi-video",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "model": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "\\S"
+      },
+      "max_bytes": {
+        "type": "integer",
+        "minimum": 1
+      }
+    },
+    "required": [
+      "model",
+      "max_bytes"
+    ],
+    "additionalProperties": false
+  },
+  "operations": [
+    {
+      "ref": "generate_video",
+      "displayKey": "video.generate",
+      "description": "根据画面描述生成一段视频并交付 MP4。每轮只提交一次，轮询和文件发布由工具完成。",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "prompt": {
+            "type": "string",
+            "minLength": 1,
+            "pattern": "\\S",
+            "description": "描述主体、动作、环境与镜头的画面提示词。"
+          }
+        },
+        "required": [
+          "prompt"
+        ],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "artifactId": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 1
+          }
+        },
+        "required": [
+          "artifactId",
+          "name",
+          "size"
+        ],
+        "additionalProperties": false
+      },
+      "handler": "generate_video"
+    }
+  ]
+}

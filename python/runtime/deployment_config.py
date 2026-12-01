@@ -107,6 +107,9 @@ def _validated(document, *, worker=False):
             _endpoint(document['images'], 'baseUrl')
             _text(document['images'], 'apiKey', secret=True)
             _text(document['images'], 'model')
+        if 'operationConnection' in document:
+            _endpoint(document['operationConnection'], 'baseUrl')
+            _text(document['operationConnection'], 'apiKey', secret=True)
         knowledge = document.get('knowledge')
         if knowledge is not None:
             from knowledge.providers import PROVIDERS
@@ -246,13 +249,13 @@ def worker_configuration():
     if document is None:
         return None
     return {key:copy.deepcopy(document[key]) for key in
-            ('runtime','model','images','databases','_mcp_catalog','knowledge') if key in document}
+            ('runtime','model','images','databases','_mcp_catalog','knowledge','operationConnection') if key in document}
 
 
 def install_worker_configuration(document):
     """Worker 导入 SDK 前安装父进程快照，后续由每轮命令刷新，不连接配置库。"""
     global _DEPLOYMENT, _WORKER
-    if not isinstance(document, dict) or set(document) - {'runtime', 'model', 'images', 'databases', '_mcp_catalog', 'knowledge'}:
+    if not isinstance(document, dict) or set(document) - {'runtime', 'model', 'images', 'databases', '_mcp_catalog', 'knowledge', 'operationConnection'}:
         raise ValueError('worker_config_invalid')
     document = _validated(document, worker=True)
     settings = _runtime_configuration(document)

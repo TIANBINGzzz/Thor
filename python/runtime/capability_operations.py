@@ -7,7 +7,7 @@ Agent。代码包不属于公共 Tool Provider，只能由源码能力声明选�
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import inspect
 import json
 from pathlib import Path
@@ -19,7 +19,6 @@ from referencing import Registry
 
 from data_access.results import json_value
 from runtime.asset_registry import ENTRY_NAME
-from runtime.claude_sdk import create_sdk_mcp_server, run_tool_thread, sdk_tool
 from runtime.run_schemas import schema_children
 
 
@@ -60,6 +59,7 @@ class CapabilityPack:
     specialize_operations: Callable | None = None
     service_assets: dict[str, str] | None = None
     parameter_schema: dict | None = None
+    model_connection_ref: str | None = None
 
 
 class CapabilityServices:
@@ -131,12 +131,14 @@ class CapabilityDocuments:
         self.base_dir = self.roots[0]
 
     async def render(self, path, output_dir):
+        from runtime.claude_sdk import run_tool_thread
         from tools.document_conversion import render_document
 
         return await run_tool_thread(render_document, path, output_dir, self.base_dir,
                                      [str(root) for root in self.roots[1:]])
 
     async def read_pdf(self, path, *, start=1, limit=5, render=False, output_dir=None):
+        from runtime.claude_sdk import run_tool_thread
         from tools.document_conversion import read_pdf
 
         return await run_tool_thread(read_pdf, path, self.base_dir,
@@ -152,6 +154,7 @@ class CapabilityArtifacts:
         self.sink = sink
 
     async def publish(self, source_path, file_name):
+        from runtime.claude_sdk import run_tool_thread
         from tools.artifacts import publish_artifact
 
         result = await run_tool_thread(publish_artifact, source_path, file_name,
@@ -175,6 +178,7 @@ class CapabilityContext:
     work_directory: Path | None = None
     deliverables_directory: Path | None = None
     mcp_error_sink: Callable | None = None
+    params: dict = field(default_factory=dict)
 
     @classmethod
     def from_runtime(cls, entry: dict[str, Any], context: dict[str, Any]):
@@ -210,6 +214,7 @@ class CapabilityContext:
             work_directory=paths["work_directory"],
             deliverables_directory=paths["deliverables_directory"],
             mcp_error_sink=context.get('mcp_error_sink'),
+            params=entry.get('params', {}),
         )
 
 
@@ -244,7 +249,7 @@ def _schema(value, label):
 
 def manifest_pack(value: dict[str, Any], ref: str) -> CapabilityPack:
     """仅校验静态 pack.json；能力目录和提示词预览不得导入 Python 代码。"""
-    if (not isinstance(value, dict) or set(value) - {"ref", "operations", "services", "parameters"}
+    if (not isinstance(value, dict) or set(value) - {"ref", "operations", "services", "parameters", "modelConnectionRef"}
             or not {'ref', 'operations'} <= set(value)
             or value.get("ref") != ref):
         raise RuntimeError("能力代码包声明无效")
@@ -253,6 +258,9 @@ def manifest_pack(value: dict[str, Any], ref: str) -> CapabilityPack:
             not ENTRY_NAME.fullmatch(name) or not isinstance(path, str) for name, path in services.items())):
         raise RuntimeError('能力 Service 依赖声明无效')
     parameters = value.get('parameters')
+    connection = value.get('modelConnectionRef')
+    if 'modelConnectionRef' in value:
+        _ref(connection, '能力模型连接引用')
     if parameters is not None:
         _schema(parameters, '能力专属配置')
     definitions = value.get("operations")
@@ -285,7 +293,8 @@ def manifest_pack(value: dict[str, Any], ref: str) -> CapabilityPack:
             output_validator=Draft202012Validator(output_schema, registry=_SCHEMA_REGISTRY),
             display_key=item.get('displayKey')))
         seen.add(operation_ref)
-    return CapabilityPack(ref, tuple(operations), tuple(services), service_assets=services, parameter_schema=parameters)
+    return CapabilityPack(ref, tuple(operations), tuple(services), service_assets=services,
+                          parameter_schema=parameters, model_connection_ref=connection)
 
 
 def validate_pack(pack, ref: str) -> CapabilityPack:
@@ -327,6 +336,8 @@ def _notify_mcp_error(sink, detail):
 
 async def _execute(operation: OperationDefinition, context: CapabilityContext, args):
     """调用同步或异步业务实现；同步实现在线程中执行并可收尾。"""
+    from runtime.claude_sdk import run_tool_thread
+
     if inspect.iscoroutinefunction(operation.execute):
         return await operation.execute(context, args)
     result = await run_tool_thread(operation.execute, context, args)
@@ -338,6 +349,8 @@ async def _execute(operation: OperationDefinition, context: CapabilityContext, a
 def build_operation_server(entry: dict[str, Any], context: dict[str, Any]):
     """只挂载能力 manifest operationRefs 中明确列出的 Operation。"""
     from capability_packs.registry import load_pack
+    # 配置库存取也会读取静态包声明，SDK 只在执行时按已安装的超时配置加载。
+    from runtime.claude_sdk import create_sdk_mcp_server, sdk_tool
 
     refs = entry.get("operation_refs", [])
     if not refs:
@@ -393,4 +406,7 @@ def build_operation_server(entry: dict[str, Any], context: dict[str, Any]):
     # 当前一次 Run 只装配一个 Capability；独立固定 namespace 避免 ref 中的
     # 分隔符破坏 SDK 的 mcp__server__tool 名称解析。
     name = "capability_ops"
-    return name, create_sdk_mcp_server(name, version="1.0.0", tools=registered), [item.ref for item in selected]
+    server = create_sdk_mcp_server(name, version="1.0.0", tools=registered)
+    if pack.model_connection_ref:
+        server['timeout'] = entry['runtime']['tool_timeout_ms']
+    return name, server, [item.ref for item in selected]

@@ -75,7 +75,7 @@ class CapabilityOperationTests(unittest.IsolatedAsyncioTestCase):
             ''')
             entry_dir = self._capability(temp / 'capabilities', operations=['calculate'])
             with patch('capability_packs.registry.PACK_ROOT', packs), \
-                 patch('runtime.capability_operations.create_sdk_mcp_server', side_effect=lambda name, **kwargs: kwargs):
+                 patch('runtime.claude_sdk.create_sdk_mcp_server', side_effect=lambda name, **kwargs: kwargs):
                 entry = {'ref': 'demo-capability', 'operation_refs': ['calculate'],
                          '_directory': str(entry_dir)}
                 failures = []
@@ -219,7 +219,7 @@ class CapabilityOperationTests(unittest.IsolatedAsyncioTestCase):
                 async def hidden(context, args): return {'answer': 'private'}
             ''')
             with patch('capability_packs.registry.PACK_ROOT', packs), \
-                 patch('runtime.capability_operations.create_sdk_mcp_server', side_effect=lambda name, **kwargs: kwargs):
+                 patch('runtime.claude_sdk.create_sdk_mcp_server', side_effect=lambda name, **kwargs: kwargs):
                 result = build_registered_tools({'ref': 'demo-capability', 'tools': [],
                     'required_tools': [], 'operation_refs': ['calculate']}, {'run_id': 'run-1'})
             self.assertEqual(result.exact_tools['capability_ops'], ['calculate'])
@@ -291,7 +291,7 @@ class CapabilityOperationTests(unittest.IsolatedAsyncioTestCase):
             packs = Path(temporary)
             create_pack(packs, [spec], "async def calculate(context, args): return {'answer': args['$id']}")
             with patch('capability_packs.registry.PACK_ROOT', packs), \
-                 patch('runtime.capability_operations.create_sdk_mcp_server', side_effect=lambda name, **kw: kw):
+                 patch('runtime.claude_sdk.create_sdk_mcp_server', side_effect=lambda name, **kw: kw):
                 _, server, _ = build_operation_server({'ref': 'demo-capability', 'operation_refs': ['calculate']},
                     {'run_id': 'run-schema'})
             result = await server['tools'][0].handler({'value': literal, '$id': 'ok'})
@@ -307,7 +307,7 @@ class CapabilityOperationTests(unittest.IsolatedAsyncioTestCase):
             packs = Path(temporary)
             create_pack(packs, [spec], "async def calculate(context, args): return {'answer': 'never'}")
             with patch('capability_packs.registry.PACK_ROOT', packs), \
-                 patch('runtime.capability_operations.create_sdk_mcp_server', side_effect=lambda name, **kw: kw):
+                 patch('runtime.claude_sdk.create_sdk_mcp_server', side_effect=lambda name, **kw: kw):
                 _, server, _ = build_operation_server({'ref': 'demo-capability', 'operation_refs': ['calculate']},
                     {'run_id': 'run-schema'})
             with patch('urllib.request.urlopen') as retrieve:
@@ -327,7 +327,7 @@ class CapabilityOperationTests(unittest.IsolatedAsyncioTestCase):
                     return {'answer': context.run_id + ':' + args['value']}
             ''')
             with patch('capability_packs.registry.PACK_ROOT', packs), \
-                 patch('runtime.capability_operations.create_sdk_mcp_server', side_effect=lambda name, **kw: kw):
+                 patch('runtime.claude_sdk.create_sdk_mcp_server', side_effect=lambda name, **kw: kw):
                 _, server, _ = build_operation_server({'ref': 'demo-capability',
                     'operation_refs': ['calculate']},
                     {'run_id': 'run-sync'})
@@ -401,7 +401,7 @@ class CapabilityOperationTests(unittest.IsolatedAsyncioTestCase):
             services.call = AsyncMock(return_value=[{'sourceKey': 'schoolDoubleHigh'}])
             with patch('runtime.capabilities.CAPABILITIES_ROOT', capabilities), \
                  patch('capability_packs.registry.PACK_ROOT', root / 'packs'), \
-                 patch('runtime.capability_operations.create_sdk_mcp_server', side_effect=lambda name, **kw: kw):
+                 patch('runtime.claude_sdk.create_sdk_mcp_server', side_effect=lambda name, **kw: kw):
                 entry = capability_entry(directory, skills_root=root / 'skills')
                 options = build_options({'capability_ref': 'demo-capability', 'run_id': 'run-data',
                     '_execution_entry': {'capability': entry}}, data_services=services)
@@ -430,7 +430,7 @@ class CapabilityOperationTests(unittest.IsolatedAsyncioTestCase):
             service = SimpleNamespace(calculate=__import__('unittest').mock.AsyncMock(return_value='service-result'))
             tool_services = SimpleNamespace(services={'example': service})
             with patch('capability_packs.registry.PACK_ROOT', packs), \
-                 patch('runtime.capability_operations.create_sdk_mcp_server', side_effect=lambda name, **kwargs: kwargs):
+                 patch('runtime.claude_sdk.create_sdk_mcp_server', side_effect=lambda name, **kwargs: kwargs):
                 _, server, _ = build_operation_server(
                     {'ref': 'demo-capability', 'operation_refs': ['calculate'],
                      'service_refs': ['example']},
@@ -473,7 +473,7 @@ class CapabilityOperationTests(unittest.IsolatedAsyncioTestCase):
                 scope = SDKToolScope()
                 scope.start()
                 with patch('capability_packs.registry.PACK_ROOT', packs), scope.capture(), \
-                     patch('runtime.capability_operations.create_sdk_mcp_server', side_effect=lambda name, **kw: kw):
+                     patch('runtime.claude_sdk.create_sdk_mcp_server', side_effect=lambda name, **kw: kw):
                     loaded = load_pack('demo-capability')
                     state = loaded.operations[0].execute.__globals__
                     _, server, _ = build_operation_server({'ref': 'demo-capability',

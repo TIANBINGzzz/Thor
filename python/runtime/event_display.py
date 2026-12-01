@@ -15,6 +15,7 @@ TOOL_DISPLAY_NAMES = {
     'document.preview': '生成文档预览',
     'document.read': '阅读文档',
     'image.generate': '生成或编辑图片',
+    'video.generate': '生成视频',
     'chart.generate': '生成图表',
     'file.publish': '提交生成文件',
     'file.read': '读取资料',
