@@ -21,6 +21,12 @@ parameters:
     - project
     origin: user_intent
     description: national按国双高标记统计；project统计唯一授权项目的全部有效记录，可用于市级项目，不允许学校范围。
+  as_of_date:
+    type: string
+    format: date
+    required: true
+    origin: user_intent
+    description: 归档目录标注的业务截止日，按业务库时区精确匹配同一自然日。
 metrics:
 - id: fund_department_coverage
   name: 资金部门归属覆盖与零执行诊断
@@ -31,18 +37,21 @@ metrics:
   - scope_mode
   grain: fund_relationship_coverage_department_diagnostic
   sql: |
-    WITH fund_base AS (
+    WITH projects AS (
+      SELECT p.tenant_id_, p.id_ FROM t_hpm_project p
+      WHERE p.tenant_id_=:tenant_id AND p.delete_flag_='0'
+        AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
+        AND (:project_id IS NULL OR p.id_=:project_id)
+    ), stage_scope AS (
+      SELECT s.project_id_, MIN(s.id_) AS stage_id, COUNT(*) AS match_count
+      FROM t_hpm_project_stage s JOIN projects p ON p.tenant_id_=s.tenant_id_ AND p.id_=s.project_id_
+      WHERE s.delete_flag_='0' AND s.name_=:year GROUP BY s.project_id_
+    ), fund_base AS (
       SELECT f.tenant_id_, f.project_id_, f.id_ AS fund_id, f.task_id_, f.execute_total_money_
       FROM t_hpm_project_fund f
-      JOIN t_hpm_project p ON p.tenant_id_ = f.tenant_id_ AND p.id_ = f.project_id_
-      WHERE f.tenant_id_ = :tenant_id AND f.delete_flag_ = '0'
-      AND p.tenant_id_ = :tenant_id AND p.delete_flag_ = '0' AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
-      AND (:project_id IS NULL OR f.project_id_ = :project_id) AND (:year IS NULL OR EXISTS (
-        SELECT 1 FROM t_hpm_project_stage s
-        WHERE s.tenant_id_ = :tenant_id AND s.tenant_id_ = f.tenant_id_
-          AND s.project_id_ = f.project_id_ AND s.id_ = f.stage_id_
-          AND s.delete_flag_ = '0' AND s.name_ = :year
-      ))
+      JOIN projects p ON p.tenant_id_=f.tenant_id_ AND p.id_=f.project_id_
+      LEFT JOIN stage_scope s ON s.project_id_=f.project_id_ AND s.stage_id=f.stage_id_
+      WHERE f.tenant_id_=:tenant_id AND f.delete_flag_='0' AND (:year IS NULL OR s.stage_id IS NOT NULL)
     ), fund_task AS (
       SELECT b.tenant_id_, b.project_id_, b.fund_id, b.execute_total_money_, t.id_ AS task_id
       FROM fund_base b JOIN t_hpm_project_task t ON t.tenant_id_ = :tenant_id
@@ -70,6 +79,7 @@ metrics:
            (SELECT COUNT(*) FROM org_metrics WHERE execute_sum = 0) AS zero_execute_department_count,
            (SELECT COUNT(*) FROM org_metrics WHERE observed_count = 0) AS all_missing_department_count,
            (SELECT COUNT(*) FROM org_metrics WHERE observed_count < fund_count) AS incomplete_department_count
+    WHERE :year IS NULL OR (SELECT MAX(match_count) FROM stage_scope)=1
   output:
   - name: total_fund_count
     description: 全部有效项目资金节点数（不限层级）
@@ -122,6 +132,7 @@ metrics:
     - 零执行部门
     - 资金关联覆盖
     rules:
+    - &fund_unique_stage 指定year时核对范围内各项目的阶段原名；同一入选项目重名或范围内无匹配阶段则无结果。先用stage_catalog消歧，不据此报零。
     - scope_mode=national沿用国双高口径；project仅统计已授权单项目，不按国双高标记排除其记录，不扩大授权或合并不同项目。
     - 只沿 Fund->有效Task->TaskOrg；不继承父任务、项目或人员部门，不按 Task.high_flag_ 改变资金范围
     - 部门覆盖诊断统计所有资金层级，不能用于金额全校合计
@@ -153,7 +164,16 @@ metrics:
   - scope_mode
   grain: funding_source_kind
   sql: |
-    WITH fund_base AS (
+    WITH projects AS (
+      SELECT p.tenant_id_, p.id_ FROM t_hpm_project p
+      WHERE p.tenant_id_=:tenant_id AND p.delete_flag_='0'
+        AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
+        AND (:project_id IS NULL OR p.id_=:project_id)
+    ), stage_scope AS (
+      SELECT s.project_id_, MIN(s.id_) AS stage_id, COUNT(*) AS match_count
+      FROM t_hpm_project_stage s JOIN projects p ON p.tenant_id_=s.tenant_id_ AND p.id_=s.project_id_
+      WHERE s.delete_flag_='0' AND s.name_=:year GROUP BY s.project_id_
+    ), fund_base AS (
       SELECT f.budget_total_money_,
              f.investment_total_money_,
              f.execute_total_money_,
@@ -183,15 +203,10 @@ metrics:
              f.execute_alone_money_,
              f.arrival_alone_money_
       FROM t_hpm_project_fund f
-    JOIN t_hpm_project p ON p.tenant_id_ = f.tenant_id_ AND p.id_ = f.project_id_
-    WHERE f.tenant_id_ = :tenant_id AND f.delete_flag_ = '0'
-      AND p.tenant_id_ = :tenant_id AND p.delete_flag_ = '0' AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
-      AND (:project_id IS NULL OR f.project_id_ = :project_id) AND f.level_ = 1 AND f.stage_id_ IS NOT NULL AND (:year IS NULL OR EXISTS (
-        SELECT 1 FROM t_hpm_project_stage s
-        WHERE s.tenant_id_ = :tenant_id AND s.tenant_id_ = f.tenant_id_
-          AND s.project_id_ = f.project_id_ AND s.id_ = f.stage_id_
-          AND s.delete_flag_ = '0' AND s.name_ = :year
-      ))
+      JOIN projects p ON p.tenant_id_=f.tenant_id_ AND p.id_=f.project_id_
+      LEFT JOIN stage_scope s ON s.project_id_=f.project_id_ AND s.stage_id=f.stage_id_
+      WHERE f.tenant_id_=:tenant_id AND f.delete_flag_='0' AND f.level_=1
+        AND NULLIF(TRIM(f.stage_id_),'') IS NOT NULL AND (:year IS NULL OR s.stage_id IS NOT NULL)
     ), source_rows AS (
       SELECT 'total' AS source_kind,
              budget_total_money_ AS budget_money,
@@ -272,7 +287,9 @@ metrics:
              THEN ROUND(100.0 * arrival_amount / NULLIF(budget_amount, 0), 2) END AS arrival_rate,
            CASE WHEN arrival_observed_count = fund_count AND execute_observed_count = fund_count
              THEN ROUND(100.0 * execute_amount / NULLIF(arrival_amount, 0), 2) END AS arrival_execution_rate
-    FROM amounts ORDER BY source_kind
+    FROM amounts
+    WHERE :year IS NULL OR (SELECT MAX(match_count) FROM stage_scope)=1
+    ORDER BY source_kind
   output:
   - name: source_kind
     description: 来源代码；total 为总额，不与分项相加
@@ -349,6 +366,7 @@ metrics:
     - 省级财政
     - 资金构成
     rules:
+    - *fund_unique_stage
     - scope_mode=national沿用国双高口径；project仅统计已授权单项目，不按国双高标记排除其记录，不扩大授权或合并不同项目。
     - 单位万元；一级资金节点且 stage_id_ 非空，排除父子层级和无阶段汇总重复
     - year=null 汇总所有年度；年度记录的当前值不等于过去截止日快照
@@ -360,34 +378,44 @@ metrics:
     parameter_schema: *id001
 - id: fund_totals
   name: 项目年度预算到位与执行
-  description: 汇总所选年度有效一级资金节点的预算、投入、到位、执行和比例；year为空时汇总有阶段记录，不代表截至某日历史累计，不包含无阶段全周期预算。单位万元。
+  description: 一级节点提供当前登记年度的预算、投入、到位、执行及比例（万元）；另计二三级节点数、二级已执行与实填零执行数。year为空时汇总有阶段的记录。
   parameters:
   - project_id
   - year
   - scope_mode
   grain: authorized_projects_selected_stages
   sql: |
-    WITH amounts AS (
-      SELECT COUNT(*) AS fund_count,
-           SUM(f.budget_total_money_) AS budget_amount,
-           COUNT(f.budget_total_money_) AS budget_observed_count,
-           SUM(f.investment_total_money_) AS investment_amount,
-           COUNT(f.investment_total_money_) AS investment_observed_count,
-           SUM(f.execute_total_money_) AS execute_amount,
-           COUNT(f.execute_total_money_) AS execute_observed_count,
-           SUM(f.arrival_total_money_) AS arrival_amount,
-           COUNT(f.arrival_total_money_) AS arrival_observed_count
-
+    WITH projects AS (
+      SELECT p.tenant_id_, p.id_ FROM t_hpm_project p
+      WHERE p.tenant_id_=:tenant_id AND p.delete_flag_='0'
+        AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
+        AND (:project_id IS NULL OR p.id_=:project_id)
+    ), stage_scope AS (
+      SELECT s.project_id_, MIN(s.id_) AS stage_id, COUNT(*) AS match_count
+      FROM t_hpm_project_stage s JOIN projects p ON p.tenant_id_=s.tenant_id_ AND p.id_=s.project_id_
+      WHERE s.delete_flag_='0' AND s.name_=:year GROUP BY s.project_id_
+    ), annual AS (
+      SELECT f.level_, f.budget_total_money_, f.investment_total_money_, f.execute_total_money_, f.arrival_total_money_
       FROM t_hpm_project_fund f
-    JOIN t_hpm_project p ON p.tenant_id_ = f.tenant_id_ AND p.id_ = f.project_id_
-    WHERE f.tenant_id_ = :tenant_id AND f.delete_flag_ = '0'
-      AND p.tenant_id_ = :tenant_id AND p.delete_flag_ = '0' AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
-      AND (:project_id IS NULL OR f.project_id_ = :project_id) AND f.level_ = 1 AND f.stage_id_ IS NOT NULL AND (:year IS NULL OR EXISTS (
-        SELECT 1 FROM t_hpm_project_stage s
-        WHERE s.tenant_id_ = :tenant_id AND s.tenant_id_ = f.tenant_id_
-          AND s.project_id_ = f.project_id_ AND s.id_ = f.stage_id_
-          AND s.delete_flag_ = '0' AND s.name_ = :year
-      ))
+      JOIN projects p ON p.tenant_id_=f.tenant_id_ AND p.id_=f.project_id_
+      LEFT JOIN stage_scope s ON s.project_id_=f.project_id_ AND s.stage_id=f.stage_id_
+      WHERE f.tenant_id_=:tenant_id AND f.delete_flag_='0' AND f.level_ IN (1,2,3)
+        AND NULLIF(TRIM(f.stage_id_),'') IS NOT NULL AND (:year IS NULL OR s.stage_id IS NOT NULL)
+    ), amounts AS (
+      SELECT COUNT(*) AS fund_count, SUM(budget_total_money_) AS budget_amount,
+             COUNT(budget_total_money_) AS budget_observed_count, SUM(investment_total_money_) AS investment_amount,
+             COUNT(investment_total_money_) AS investment_observed_count, SUM(execute_total_money_) AS execute_amount,
+             COUNT(execute_total_money_) AS execute_observed_count, SUM(arrival_total_money_) AS arrival_amount,
+             COUNT(arrival_total_money_) AS arrival_observed_count
+      FROM annual WHERE level_ = 1
+    ), detail_counts AS (
+      SELECT COUNT(CASE WHEN level_ = 2 THEN 1 END) AS level2_count,
+             COUNT(CASE WHEN level_ = 3 THEN 1 END) AS level3_count,
+             COUNT(CASE WHEN level_ = 2 AND execute_total_money_ > 0 THEN 1 END) AS level2_started_count,
+             COUNT(CASE WHEN level_ = 2 AND budget_total_money_ <> 0 AND execute_total_money_ = 0 THEN 1 END) AS level2_zero_execute_count,
+             COUNT(CASE WHEN level_ = 2 THEN budget_total_money_ END) AS level2_budget_observed_count,
+             COUNT(CASE WHEN level_ = 2 THEN execute_total_money_ END) AS level2_execute_observed_count
+      FROM annual
     )
     SELECT fund_count,
            budget_amount,
@@ -403,11 +431,14 @@ metrics:
            CASE WHEN budget_observed_count = fund_count AND arrival_observed_count = fund_count
              THEN ROUND(100.0 * arrival_amount / NULLIF(budget_amount, 0), 2) END AS arrival_rate,
            CASE WHEN arrival_observed_count = fund_count AND execute_observed_count = fund_count
-             THEN ROUND(100.0 * execute_amount / NULLIF(arrival_amount, 0), 2) END AS arrival_execution_rate
-    FROM amounts
+             THEN ROUND(100.0 * execute_amount / NULLIF(arrival_amount, 0), 2) END AS arrival_execution_rate,
+           level2_count, level3_count, level2_started_count, level2_zero_execute_count,
+           level2_budget_observed_count, level2_execute_observed_count
+    FROM amounts CROSS JOIN detail_counts
+    WHERE :year IS NULL OR (SELECT MAX(match_count) FROM stage_scope)=1
   output:
   - name: fund_count
-    description: 资金节点数
+    description: 一级年度资金节点数
     type: integer
     nullable: false
     unit: 条
@@ -466,6 +497,12 @@ metrics:
     type: number
     nullable: true
     unit: '%'
+  - {name: level2_count, description: 二级预算节点数, type: integer, nullable: false, unit: 条}
+  - {name: level3_count, description: 三级预算节点数, type: integer, nullable: false, unit: 条}
+  - {name: level2_started_count, description: 二级节点中执行金额实填且大于零的条数, type: integer, nullable: false, unit: 条}
+  - {name: level2_zero_execute_count, description: 二级节点中预算实填非零且执行实填为零的条数, type: integer, nullable: false, unit: 条}
+  - {name: level2_budget_observed_count, description: 二级预算金额实填条数, type: integer, nullable: false, unit: 条}
+  - {name: level2_execute_observed_count, description: 二级执行金额实填条数, type: integer, nullable: false, unit: 条}
   validation:
     aliases:
     - 资金执行率
@@ -476,6 +513,7 @@ metrics:
     - 资金到位率
     - 项目年度预算到位与执行
     rules:
+    - *fund_unique_stage
     - scope_mode=national沿用国双高口径；project仅统计已授权单项目，不按国双高标记排除其记录，不扩大授权或合并不同项目。
     - 单位万元；一级资金节点且 stage_id_ 非空，排除父子层级和无阶段汇总重复
     - year=null 汇总所有年度；年度记录的当前值不等于过去截止日快照
@@ -485,10 +523,333 @@ metrics:
     - fund_count=0 与非空记录且金额=0 分开解释
     - 投入不是执行；不能把到位率自动填成含义未明确的收入预算执行率
     - fund_count为非负整数；无记录时金额和比率均为null
-    - 各已填报数量介于0和fund_count之间；未全填报的金额仅能作为已填报部分
+    - 一级金额各实填数介于0和fund_count之间；未全填报的金额仅能作为已填报部分
+    - 二级预算及执行实填数分别与level2_count比较；已执行与零执行不覆盖未填、零预算零执行或负数调整，不用两者之和倒推二级总数。
     - 分子分母对应金额均全填报且分母非0时计算，否则为null；保留两位小数，不强行封顶为100
     - 到位为0但执行大于0时标记矛盾，先核实后解释；万元换算亿元除以10000
     parameter_schema: *id001
+- id: fund_level2_details
+  name: 年度二级预算明细与负责人、负责部门
+  description: 逐个二级资金节点返回当前登记的父级、预算、到位、执行和关联任务的责任人/主部门。金额每节点仅一行，可定位未匹配一级父节点的明细。
+  parameters: [project_id, year, scope_mode]
+  grain: stage_fund_detail_or_responsibility
+  sql: |
+    WITH stage_scope AS (
+      SELECT s.project_id_, MIN(s.id_) AS stage_id, MIN(p.name_) AS project_name, COUNT(*) AS match_count
+      FROM t_hpm_project_stage s
+      JOIN t_hpm_project p ON p.tenant_id_=s.tenant_id_ AND p.id_=s.project_id_ AND p.delete_flag_='0'
+      WHERE s.tenant_id_=:tenant_id AND s.delete_flag_='0' AND s.name_=:year
+        AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
+        AND (:project_id IS NULL OR s.project_id_=:project_id)
+      GROUP BY s.project_id_
+    ), items AS (
+      SELECT RANK() OVER (ORDER BY f.project_id_, f.stage_id_, parent.code_, f.code_, f.id_) AS item_no,
+             f.tenant_id_, f.project_id_, t.id_ AS task_id, s.project_name,
+             CASE WHEN parent.id_ IS NOT NULL THEN 1 ELSE 0 END AS parent_matched,
+             parent.code_ AS parent_fund_code, parent.name_ AS parent_fund_name,
+             f.code_ AS fund_code, f.name_ AS fund_name, f.budget_total_money_ AS budget_amount,
+             f.arrival_total_money_ AS arrival_amount, f.execute_total_money_ AS execute_amount
+      FROM t_hpm_project_fund f
+      JOIN stage_scope s ON s.project_id_=f.project_id_ AND s.stage_id=f.stage_id_
+      LEFT JOIN t_hpm_project_fund parent ON parent.tenant_id_=f.tenant_id_ AND parent.project_id_=f.project_id_
+        AND parent.stage_id_=f.stage_id_ AND parent.id_=f.parent_id_ AND parent.level_=1 AND parent.delete_flag_='0'
+      LEFT JOIN t_hpm_project_task t ON t.tenant_id_=f.tenant_id_ AND t.project_id_=f.project_id_
+        AND t.id_=f.task_id_ AND t.delete_flag_='0'
+      WHERE f.tenant_id_=:tenant_id AND f.delete_flag_='0' AND f.level_=2
+    ), entries AS (
+      SELECT item_no, 'amount' AS row_kind, NULL AS responsibility_name FROM items
+      UNION ALL
+      SELECT i.item_no, 'leader',
+             CASE WHEN COUNT(DISTINCT NULLIF(TRIM(m.user_name_), ''))=1 THEN MAX(NULLIF(TRIM(m.user_name_), '')) END
+      FROM items i JOIN t_hpm_project_task_member m ON m.tenant_id_=i.tenant_id_ AND m.project_id_=i.project_id_
+        AND m.task_id_=i.task_id AND m.type_='0' AND m.delete_flag_='0'
+      WHERE NULLIF(TRIM(m.user_id_), '') IS NOT NULL
+      GROUP BY i.item_no, m.user_id_
+      UNION ALL
+      SELECT i.item_no, 'department',
+             CASE WHEN COUNT(DISTINCT NULLIF(TRIM(o.main_org_name_), ''))=1 THEN MAX(NULLIF(TRIM(o.main_org_name_), '')) END
+      FROM items i JOIN t_hpm_project_task_org o ON o.tenant_id_=i.tenant_id_ AND o.project_id_=i.project_id_
+        AND o.task_id_=i.task_id
+      WHERE NULLIF(TRIM(o.main_org_id_), '') IS NOT NULL
+      GROUP BY i.item_no, o.main_org_id_
+    )
+    SELECT i.item_no, e.row_kind, i.project_name, i.parent_matched, i.parent_fund_code, i.parent_fund_name,
+           i.fund_code, i.fund_name,
+           CASE WHEN e.row_kind='amount' THEN i.budget_amount END AS budget_amount,
+           CASE WHEN e.row_kind='amount' THEN i.arrival_amount END AS arrival_amount,
+           CASE WHEN e.row_kind='amount' THEN i.execute_amount END AS execute_amount,
+           CASE WHEN e.row_kind='amount' THEN ROUND(100.0*i.execute_amount/NULLIF(i.budget_amount,0),2) END AS budget_execution_rate,
+           e.responsibility_name
+    FROM items i JOIN entries e ON e.item_no=i.item_no
+    WHERE (SELECT MAX(match_count) FROM stage_scope)=1
+    ORDER BY i.item_no, CASE e.row_kind WHEN 'amount' THEN 0 WHEN 'leader' THEN 1 ELSE 2 END, e.responsibility_name
+  output:
+  - {name: item_no, description: 本次结果内二级资金节点序号，合并同序号的责任关系, type: integer, nullable: false}
+  - {name: row_kind, description: amount 金额行、leader 负责人行、department 主部门行, type: string, nullable: false}
+  - {name: project_name, description: 当前登记项目名称, type: string, nullable: true}
+  - {name: parent_matched, description: 同一租户项目阶段匹配有效一级预算为1，否则为0, type: integer, nullable: false}
+  - {name: parent_fund_code, description: 一级预算编码, type: string, nullable: true}
+  - {name: parent_fund_name, description: 一级资金节点名称, type: string, nullable: true}
+  - {name: fund_code, description: 二级预算编码, type: string, nullable: true}
+  - {name: fund_name, description: 二级预算名称, type: string, nullable: true}
+  - {name: budget_amount, description: 当前登记预算，仅金额行, type: number, nullable: true, unit: 万元}
+  - {name: arrival_amount, description: 当前登记到位，仅金额行, type: number, nullable: true, unit: 万元}
+  - {name: execute_amount, description: 当前登记执行，仅金额行, type: number, nullable: true, unit: 万元}
+  - {name: budget_execution_rate, description: 已填执行/非零已填预算，仅金额行, type: number, nullable: true, unit: '%'}
+  - {name: responsibility_name, description: 责任关系行的姓名或部门名；缺失或同一对象名称冲突时为空, type: string, nullable: true}
+  validation:
+    required_values: [year]
+    aliases: [二级预算明细, 二级预算执行情况, 资金明细负责人]
+    rules:
+    - *fund_unique_stage
+    - 每个item_no的amount行计一次，负责人和主部门各按其关系键去重，只有有效任务的直接关联可以归属。责任行不承载金额。
+    - 复核按一级归类的明细时仅取parent_matched=1，另列未匹配数量及影响；父节点名称取资金树，不以任务名称替代。二级合计不得与一级年度总额相加。
+    - 当前登记值不能回填历史截止日；未填金额保留空，零预算时执行率为空。
+    parameter_schema: *id001
+- id: fund_level2_listed_sources
+  name: 二级预算所列三类资金来源及小计
+  description: 按二级资金节点汇总省级财政、企业、自筹的当前预算、到位和执行。所列三类小计只汇总这三组来源字段。
+  parameters: [project_id, year, scope_mode]
+  grain: stage_level2_listed_source
+  sql: |
+    WITH stage_scope AS (
+      SELECT s.project_id_, MIN(s.id_) AS stage_id, COUNT(*) AS match_count
+      FROM t_hpm_project_stage s
+      JOIN t_hpm_project p ON p.tenant_id_=s.tenant_id_ AND p.id_=s.project_id_ AND p.delete_flag_='0'
+      WHERE s.tenant_id_=:tenant_id AND s.delete_flag_='0' AND s.name_=:year
+        AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
+        AND (:project_id IS NULL OR s.project_id_=:project_id)
+      GROUP BY s.project_id_
+    ), source_kinds AS (
+      SELECT 'province' AS source_kind UNION ALL SELECT 'enterprise' UNION ALL SELECT 'alone'
+    ), components AS (
+      SELECT k.source_kind,
+             CASE k.source_kind WHEN 'province' THEN f.budget_province_money_ WHEN 'enterprise' THEN f.budget_enterprise_money_ ELSE f.budget_alone_money_ END AS budget,
+             CASE k.source_kind WHEN 'province' THEN f.arrival_province_money_ WHEN 'enterprise' THEN f.arrival_enterprise_money_ ELSE f.arrival_alone_money_ END AS arrival,
+             CASE k.source_kind WHEN 'province' THEN f.execute_province_money_ WHEN 'enterprise' THEN f.execute_enterprise_money_ ELSE f.execute_alone_money_ END AS spent
+      FROM t_hpm_project_fund f
+      JOIN stage_scope s ON s.project_id_=f.project_id_ AND s.stage_id=f.stage_id_
+      CROSS JOIN source_kinds k
+      WHERE f.tenant_id_=:tenant_id AND f.delete_flag_='0' AND f.level_=2
+    ), amounts AS (
+      SELECT source_kind, COUNT(*) AS component_count, SUM(budget) AS budget_amount, COUNT(budget) AS budget_observed_count,
+             SUM(arrival) AS arrival_amount, COUNT(arrival) AS arrival_observed_count,
+             SUM(spent) AS execute_amount, COUNT(spent) AS execute_observed_count
+      FROM components GROUP BY source_kind
+      UNION ALL
+      SELECT 'listed_subtotal', COUNT(*), SUM(budget), COUNT(budget), SUM(arrival), COUNT(arrival), SUM(spent), COUNT(spent)
+      FROM components HAVING COUNT(*)>0
+    )
+    SELECT source_kind, CASE source_kind WHEN 'province' THEN '省级财政资金' WHEN 'enterprise' THEN '企业资金'
+             WHEN 'alone' THEN '自筹资金' ELSE '所列三类来源小计' END AS source_name, component_count,
+           budget_amount, budget_observed_count, arrival_amount, arrival_observed_count, execute_amount, execute_observed_count,
+           CASE WHEN budget_observed_count=component_count AND arrival_observed_count=component_count
+             THEN ROUND(100.0*arrival_amount/NULLIF(budget_amount,0),2) END AS arrival_rate,
+           CASE WHEN arrival_observed_count=component_count AND execute_observed_count=component_count
+             THEN ROUND(100.0*execute_amount/NULLIF(arrival_amount,0),2) END AS arrival_execution_rate
+    FROM amounts WHERE (SELECT MAX(match_count) FROM stage_scope)=1
+    ORDER BY CASE source_kind WHEN 'province' THEN 1 WHEN 'enterprise' THEN 2 WHEN 'alone' THEN 3 ELSE 4 END
+  output:
+  - {name: source_kind, description: province、enterprise、alone 或 listed_subtotal, type: string, nullable: false}
+  - {name: source_name, description: 来源名称或所列三类来源小计, type: string, nullable: false}
+  - {name: component_count, description: 应填的节点与来源组合数，小计为二级节点数乘三, type: integer, nullable: false, unit: 条}
+  - &budget_sum {name: budget_amount, description: 预算已填金额合计, type: number, nullable: true, unit: 万元}
+  - &budget_count {name: budget_observed_count, description: 预算实填条数, type: integer, nullable: false, unit: 条}
+  - {name: arrival_amount, description: 到位已填金额合计, type: number, nullable: true, unit: 万元}
+  - {name: arrival_observed_count, description: 到位实填条数, type: integer, nullable: false, unit: 条}
+  - &execute_sum {name: execute_amount, description: 执行已填金额合计, type: number, nullable: true, unit: 万元}
+  - &execute_count {name: execute_observed_count, description: 执行实填条数, type: integer, nullable: false, unit: 条}
+  - {name: arrival_rate, description: 完整到位合计/完整预算合计, type: number, nullable: true, unit: '%'}
+  - {name: arrival_execution_rate, description: 完整执行合计/完整到位合计, type: number, nullable: true, unit: '%'}
+  validation:
+    required_values: [year]
+    aliases: [二级资金来源, 所列三类资金小计, 省级财政行业企业自筹]
+    rules:
+    - *fund_unique_stage
+    - 三类小计不含中央、地方、举办方等其他来源，也不使用节点自身total字段；与一级年度总额或一级分来源不得混算。自筹的具体出资主体及行业企业标签须有依据。
+    - 实填数小于component_count时仅为已填部分，全空为null、实填0保留。计算比率要求两项完整、分母非零；无二级节点返回空结果。
+    - 金额取所选年度阶段的当前登记；历史月末或年末正式数需要当时生效的凭证或版本。
+    parameter_schema: *id001
+- id: fund_level2_department_amounts
+  name: 二级预算部门执行与归属覆盖
+  description: 按有效任务直接关联的主部门归集二级预算及执行，另列可归属资金的去重小计、归属覆盖率和可计算部门的执行情况。
+  parameters: [project_id, year, scope_mode]
+  grain: stage_level2_department_or_attributed_total
+  sql: |
+    WITH stage_scope AS (
+      SELECT s.project_id_, MIN(s.id_) AS stage_id, COUNT(*) AS match_count
+      FROM t_hpm_project_stage s
+      JOIN t_hpm_project p ON p.tenant_id_=s.tenant_id_ AND p.id_=s.project_id_ AND p.delete_flag_='0'
+      WHERE s.tenant_id_=:tenant_id AND s.delete_flag_='0' AND s.name_=:year
+        AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
+        AND (:project_id IS NULL OR s.project_id_=:project_id)
+      GROUP BY s.project_id_
+    ), eligible AS (
+      SELECT f.tenant_id_, f.project_id_, f.id_ AS fund_id, f.task_id_,
+             f.budget_total_money_ AS budget, f.execute_total_money_ AS spent
+      FROM t_hpm_project_fund f
+      JOIN stage_scope s ON s.project_id_=f.project_id_ AND s.stage_id=f.stage_id_
+      WHERE f.tenant_id_=:tenant_id AND f.delete_flag_='0' AND f.level_=2
+    ), fund_org AS (
+      SELECT f.project_id_, f.fund_id, f.budget, f.spent, o.main_org_id_ AS department_id,
+             MIN(NULLIF(TRIM(o.main_org_name_),'')) AS first_name, MAX(NULLIF(TRIM(o.main_org_name_),'')) AS last_name
+      FROM eligible f
+      JOIN t_hpm_project_task t ON t.tenant_id_=f.tenant_id_ AND t.project_id_=f.project_id_
+        AND t.id_=f.task_id_ AND t.delete_flag_='0'
+      JOIN t_hpm_project_task_org o ON o.tenant_id_=t.tenant_id_ AND o.project_id_=t.project_id_ AND o.task_id_=t.id_
+      WHERE NULLIF(TRIM(o.main_org_id_),'') IS NOT NULL
+      GROUP BY f.project_id_, f.fund_id, f.budget, f.spent, o.main_org_id_
+    ), attributed AS (
+      SELECT project_id_, fund_id, budget, spent, COUNT(*) AS org_count FROM fund_org
+      GROUP BY project_id_, fund_id, budget, spent
+    ), amounts AS (
+      SELECT 'department' AS row_kind, department_id,
+             CASE WHEN MIN(first_name)=MAX(last_name) THEN MIN(first_name) END AS department_name,
+             COUNT(*) AS fund_count, SUM(budget) AS budget_amount, COUNT(budget) AS budget_observed_count,
+             SUM(spent) AS execute_amount, COUNT(spent) AS execute_observed_count
+      FROM fund_org GROUP BY department_id
+      UNION ALL
+      SELECT 'attributed_total', NULL, NULL, COUNT(*), SUM(budget), COUNT(budget), SUM(spent), COUNT(spent)
+      FROM attributed
+    ), rates AS (
+      SELECT amounts.*, CASE WHEN budget_observed_count=fund_count AND execute_observed_count=fund_count
+             THEN 100.0*execute_amount/NULLIF(budget_amount,0) END AS raw_rate
+      FROM amounts
+    ), coverage AS (
+      SELECT (SELECT COUNT(*) FROM eligible) AS eligible_fund_count, COUNT(*) AS attributed_fund_count,
+             COUNT(CASE WHEN org_count>1 THEN 1 END) AS multi_department_fund_count
+      FROM attributed
+    ), departments AS (
+      SELECT COUNT(*) AS department_count, COUNT(raw_rate) AS comparable_department_count,
+             COUNT(CASE WHEN raw_rate>20 THEN 1 END) AS over_twenty_department_count,
+             COUNT(CASE WHEN raw_rate=0 THEN 1 END) AS zero_execution_department_count
+      FROM rates WHERE row_kind='department'
+    )
+    SELECT r.row_kind, r.department_name, r.fund_count, r.budget_amount, r.budget_observed_count,
+           r.execute_amount, r.execute_observed_count, ROUND(r.raw_rate,2) AS budget_execution_rate,
+           c.eligible_fund_count, c.attributed_fund_count, c.multi_department_fund_count,
+           ROUND(100.0*c.attributed_fund_count/NULLIF(c.eligible_fund_count,0),2) AS coverage_rate,
+           CASE WHEN r.row_kind='attributed_total' THEN d.department_count END AS department_count,
+           CASE WHEN r.row_kind='attributed_total' THEN d.comparable_department_count END AS comparable_department_count,
+           CASE WHEN r.row_kind='attributed_total' THEN d.over_twenty_department_count END AS over_twenty_department_count,
+           CASE WHEN r.row_kind='attributed_total' THEN d.zero_execution_department_count END AS zero_execution_department_count
+    FROM rates r CROSS JOIN coverage c CROSS JOIN departments d
+    WHERE (SELECT MAX(match_count) FROM stage_scope)=1
+    ORDER BY CASE r.row_kind WHEN 'department' THEN 0 ELSE 1 END, r.raw_rate DESC, r.department_name, r.department_id
+  output:
+  - {name: row_kind, description: department 为各主部门，attributed_total 为已归属资金去重小计, type: string, nullable: false}
+  - {name: department_name, description: 主部门名称，缺失、同一部门名称冲突或小计行时为空, type: string, nullable: true}
+  - {name: fund_count, description: 本部门或已归属小计内的唯一二级资金节点数, type: integer, nullable: false, unit: 条}
+  - *budget_sum
+  - *budget_count
+  - *execute_sum
+  - *execute_count
+  - {name: budget_execution_rate, description: 完整执行金额/非零完整预算金额, type: number, nullable: true, unit: '%'}
+  - {name: eligible_fund_count, description: 所选范围全部二级资金节点数, type: integer, nullable: false, unit: 条}
+  - {name: attributed_fund_count, description: 至少关联一个有效主部门的去重二级资金数, type: integer, nullable: false, unit: 条}
+  - {name: multi_department_fund_count, description: 同时归属多个主部门的二级资金数, type: integer, nullable: false, unit: 条}
+  - {name: coverage_rate, description: 已归属去重资金数/全部二级资金数, type: number, nullable: true, unit: '%'}
+  - {name: department_count, description: 可归属的主部门数，仅小计行, type: integer, nullable: true, unit: 个}
+  - {name: comparable_department_count, description: 预算执行率可计算的部门数，仅小计行, type: integer, nullable: true, unit: 个}
+  - {name: over_twenty_department_count, description: 未舍入预算执行率严格超过20%的部门数，仅小计行, type: integer, nullable: true, unit: 个}
+  - {name: zero_execution_department_count, description: 预算实填非零且执行实填合计为零的部门数，仅小计行, type: integer, nullable: true, unit: 个}
+  validation:
+    required_values: [year]
+    aliases: [二级预算部门执行进度, 二级资金部门覆盖, 部门预算执行超过20%, 部门零执行]
+    rules:
+    - *fund_unique_stage
+    - 同一二级资金在每个直接关联主部门各计一次，小计按项目和资金去重，无归属不参与小计。部门行相加可能重复；不得作一级年度总额。
+    - 披露coverage_rate及多部门资金数；覆盖不足100%时小计仅为已归属部分，低于95%仅作局部诊断，无二级资金时覆盖率为空。
+    - 比较执行率要求组内预算和执行全部实填且预算合计非零；部分填报金额只描述已填部分。仅对可计算的部门统计严格超过20%与零执行，使用未舍入比率。
+    - 所选年度阶段及部门关系取当前登记，历史截止日须有当时有效的金额及部门归属依据。
+    parameter_schema: *id001
+- id: fund_archive_at_date
+  name: 按精确截止日复算归档一级预算与执行
+  description: 仅在已授权单项目的唯一建设阶段、指定自然日的唯一有效资金归档内复算一级预算和执行。展示建档时间、后续修订及来源键质量，供标明归档时点的引用。
+  parameters: [project_id, year, as_of_date]
+  grain: selected_project_stage_archive_business_date
+  sql: |
+    WITH stage AS (
+      SELECT COUNT(*) AS stage_match_count, CASE WHEN COUNT(*)=1 THEN MIN(s.id_) END AS stage_id
+      FROM t_hpm_project_stage s
+      JOIN t_hpm_project p ON p.tenant_id_=s.tenant_id_ AND p.id_=s.project_id_ AND p.delete_flag_='0'
+      WHERE s.tenant_id_=:tenant_id AND s.project_id_=:project_id AND s.name_=:year AND s.delete_flag_='0'
+    ), archive AS (
+      SELECT COUNT(*) AS archive_count, CASE WHEN COUNT(*)=1 THEN MIN(c.id_) END AS archive_id,
+             CASE WHEN COUNT(*)=1 THEN MIN(c.date_) END AS archive_date,
+             CASE WHEN COUNT(*)=1 THEN MIN(c.create_time_) END AS created_at,
+             CASE WHEN COUNT(*)=1 THEN MIN(c.update_time_) END AS updated_at
+      FROM t_hpm_project_fund_history_catalog c JOIN stage s ON s.stage_id=c.stage_id_
+      WHERE c.tenant_id_=:tenant_id AND c.project_id_=:project_id AND c.delete_flag_='0'
+        AND c.date_>=:as_of_date AND c.date_<ADDDATE(:as_of_date,1)
+    ), history AS (
+      SELECT NULLIF(TRIM(h.source_id_),'') AS source_key, h.level_, h.budget_total_money_ AS budget,
+             h.execute_total_money_ AS spent, h.create_time_, h.update_time_
+      FROM t_hpm_project_fund_history h JOIN archive a ON a.archive_id=h.catalog_id_
+      JOIN stage s ON s.stage_id=h.stage_id_
+      WHERE h.tenant_id_=:tenant_id AND h.project_id_=:project_id AND h.delete_flag_='0'
+    ), stats AS (
+      SELECT COUNT(*) AS history_row_count, COUNT(*)-COUNT(source_key) AS missing_source_count,
+             COUNT(source_key)-COUNT(DISTINCT source_key) AS duplicate_source_extra_count,
+             COUNT(CASE WHEN level_=1 THEN 1 END) AS level1_count,
+             COUNT(CASE WHEN level_=1 THEN budget END) AS budget_observed_count,
+             SUM(CASE WHEN level_=1 THEN budget END) AS budget_amount,
+             COUNT(CASE WHEN level_=1 THEN spent END) AS execute_observed_count,
+             SUM(CASE WHEN level_=1 THEN spent END) AS execute_amount,
+             COUNT(CASE WHEN create_time_>=ADDDATE(:as_of_date,1) OR update_time_>=ADDDATE(:as_of_date,1)
+                        THEN 1 END) AS late_detail_count,
+             COUNT(CASE WHEN create_time_ IS NULL OR update_time_ IS NULL OR update_time_<create_time_
+                        THEN 1 END) AS unknown_detail_time_count
+      FROM history
+    )
+    SELECT :as_of_date AS requested_date, s.stage_match_count,
+           CASE WHEN s.stage_match_count=1 THEN a.archive_count END AS archive_count,
+           a.archive_date, a.created_at AS archive_created_at, a.updated_at AS archive_updated_at,
+           CASE WHEN a.created_at>=ADDDATE(:as_of_date,1) THEN 1 WHEN a.created_at IS NOT NULL THEN 0 END AS archive_created_after_cutoff,
+           CASE WHEN a.archive_count=1 THEN
+             CASE WHEN a.created_at>=ADDDATE(:as_of_date,1) OR a.updated_at>=ADDDATE(:as_of_date,1) OR h.late_detail_count>0 THEN 1
+                  WHEN a.created_at IS NOT NULL AND a.updated_at>=a.created_at AND h.unknown_detail_time_count=0 THEN 0 END
+           END AS changed_after_cutoff,
+           CASE WHEN a.archive_count=1 THEN h.history_row_count END AS history_row_count,
+           CASE WHEN a.archive_count=1 THEN h.missing_source_count END AS missing_source_count,
+           CASE WHEN a.archive_count=1 THEN h.duplicate_source_extra_count END AS duplicate_source_extra_count,
+           CASE WHEN a.archive_count=1 THEN h.level1_count END AS level1_count,
+           CASE WHEN a.archive_count=1 THEN h.budget_observed_count END AS budget_observed_count,
+           CASE WHEN a.archive_count=1 THEN h.execute_observed_count END AS execute_observed_count,
+           CASE WHEN h.missing_source_count=0 AND h.duplicate_source_extra_count=0 THEN h.budget_amount END AS budget_amount,
+           CASE WHEN h.missing_source_count=0 AND h.duplicate_source_extra_count=0 THEN h.execute_amount END AS execute_amount,
+           CASE WHEN h.missing_source_count=0 AND h.duplicate_source_extra_count=0
+                  AND h.budget_observed_count=h.level1_count AND h.execute_observed_count=h.level1_count
+             THEN ROUND(100.0*h.execute_amount/NULLIF(h.budget_amount,0),2) END AS budget_execution_rate
+    FROM stage s CROSS JOIN archive a CROSS JOIN stats h
+  output:
+  - {name: requested_date, description: 请求的自然日截止日期, type: string, nullable: false}
+  - {name: stage_match_count, description: 已授权项目内原名匹配的有效阶段数, type: integer, nullable: false, unit: 个}
+  - {name: archive_count, description: 唯一阶段下标注本日截止的有效目录数；阶段未唯一时为空, type: integer, nullable: true, unit: 个}
+  - {name: archive_date, description: 唯一目录登记的业务截止日期时间, type: string, nullable: true}
+  - {name: archive_created_at, description: 唯一目录的实际建档时间, type: string, nullable: true}
+  - {name: archive_updated_at, description: 唯一目录的最后修改时间, type: string, nullable: true}
+  - {name: archive_created_after_cutoff, description: 次日零点起建档为1，截至当日已建档为0，时间未知为空, type: integer, nullable: true}
+  - {name: changed_after_cutoff, description: 目录或同范围明细存在截止日后创建或修改为1；完整时间均无迟录为0，其余为空, type: integer, nullable: true}
+  - {name: history_row_count, description: 唯一目录内同项目同阶段所有有效层级的明细行数, type: integer, nullable: true, unit: 条}
+  - {name: missing_source_count, description: 有效明细中来源节点键缺失或空白的行数, type: integer, nullable: true, unit: 条}
+  - {name: duplicate_source_extra_count, description: 全层级有效明细中非空来源键重复的额外行数, type: integer, nullable: true, unit: 条}
+  - {name: level1_count, description: 归档内一级资金物理行数，结合来源键诊断解释, type: integer, nullable: true, unit: 条}
+  - {name: budget_observed_count, description: 一级归档预算实填行数, type: integer, nullable: true, unit: 条}
+  - {name: execute_observed_count, description: 一级归档执行实填行数, type: integer, nullable: true, unit: 条}
+  - {name: budget_amount, description: 唯一归档且来源键完整唯一时的一级预算已填金额, type: number, nullable: true, unit: 万元}
+  - {name: execute_amount, description: 唯一归档且来源键完整唯一时的一级执行已填金额, type: number, nullable: true, unit: 万元}
+  - {name: budget_execution_rate, description: 完整执行金额/非零完整预算金额, type: number, nullable: true, unit: '%'}
+  validation:
+    required_values: [year]
+    aliases: [资金历史归档, 年末归档预算执行, 月末资金归档复算]
+    rules:
+    - 先核对stage_match_count=1及archive_count=1，缺失或多版本只给诊断；不择近日期，不按最新创建时间选版本。
+    - 全层级归档明细的来源键须完整唯一，金额只汇总一级。一级实填数少于一级行数时金额仅为已填部分；全无金额及零分母分别保留。
+    - 标注目录截止时间、建档时间及后续修改。即使未发现迟录，也只证明当前可见的归档内容；历史当时正式生效值另见fund_amounts_as_of。归档未提供历史到位金额。
+    parameter_schema:
+      properties: {project_id: {type: string, minLength: 1}, year: {type: string, minLength: 1}}
+      required: [project_id, year]
 - id: project_cycle_budget
   name: 项目全建设期预算
   description: 汇总项目无年度阶段的一级资金预算记录，反映当前登记的全建设期预算及填报完整性；不与年度预算重复相加。
@@ -534,6 +895,15 @@ metrics:
     - 无记录或预算全部未填时为null；记录非空且预算全填报后才能作为完整预算；登记为0不证明业务预算确为0
     parameter_schema: *id001
 pending:
+  fund_amounts_as_of:
+    name: 截止日当时生效的历史资金金额
+    description: 历史月末或年末按当时生效的预算、到位、执行及归属统计；事后归档复算另标归档时间和范围。
+    status: blocked
+    version: 1
+    blockers:
+    - 年度资金主表只有当前登记值；具名截止日的历史目录可能在截止后建档，尚未证实任意截止日当时可见的完整版本。
+    - 需核对所选项目及阶段的归档覆盖、生效和建档时点、后续修订以及历史到位金额；按部门出数还须核验同期归属。
+    candidate_queries: [fund_archive_at_date]
   income_budget_execution_rate:
     name: 收入预算执行率
     description: 收入实际执行额相对于对应收入预算的比例，须明确收入确认、预算范围及统计期间。

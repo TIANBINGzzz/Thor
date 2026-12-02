@@ -24,7 +24,8 @@ class CustomerDataBoundaryTests(unittest.TestCase):
             policy = resolve_data_access(context, source, configured['schoolDoubleHigh'], catalog)
             self.assertEqual(policy['authorized_tenants'], ['business-a'])
             self.assertEqual(policy['domains']['hpm']['tables'], catalog.schema('schoolDoubleHigh', 'hpm')['tables'])
-            self.assertEqual(len(policy['domains']['hpm']['queries']), 34)
+            registered = catalog.domain('schoolDoubleHigh', 'hpm')[1]['queries']
+            self.assertEqual(set(policy['domains']['hpm']['queries']), {query['id'] for query in registered})
             self.assertTrue(policy['dynamic_sql_enabled'])
             other = DataContext('other', 'runtime-b', 'user-a', 'qa', Path(folder), data_tenant_id='business-b')
             self.assertEqual(resolve_data_access(other, source, configured['schoolDoubleHigh'], catalog)['authorized_tenants'],

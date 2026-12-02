@@ -1,6 +1,69 @@
 {
   "tenant_column": "tenant_id_",
   "tables": {
+    "t_hpm_project_fund_history_catalog": {
+      "tenant_id_": "VARCHAR",
+      "id_": "VARCHAR",
+      "project_id_": "VARCHAR",
+      "stage_id_": "VARCHAR",
+      "date_": "DATETIME",
+      "create_time_": "TIMESTAMP",
+      "update_time_": "TIMESTAMP",
+      "delete_flag_": "VARCHAR"
+    },
+    "t_hpm_project_fund_history": {
+      "tenant_id_": "VARCHAR",
+      "id_": "VARCHAR",
+      "catalog_id_": "VARCHAR",
+      "source_id_": "VARCHAR",
+      "project_id_": "VARCHAR",
+      "stage_id_": "VARCHAR",
+      "level_": "INT",
+      "budget_total_money_": "FLOAT",
+      "execute_total_money_": "FLOAT",
+      "delete_flag_": "VARCHAR",
+      "create_time_": "TIMESTAMP",
+      "update_time_": "TIMESTAMP"
+    },
+    "t_hpm_project_task_month_progress": {
+      "tenant_id_": "VARCHAR",
+      "project_id_": "VARCHAR",
+      "task_id_": "VARCHAR",
+      "id_": "VARCHAR",
+      "year_": "VARCHAR",
+      "month_": "VARCHAR",
+      "progress_": "LONGTEXT",
+      "create_time_": "TIMESTAMP",
+      "update_time_": "TIMESTAMP"
+    },
+    "t_hpm_project_task_feedback_month": {
+      "tenant_id_": "VARCHAR",
+      "project_id_": "VARCHAR",
+      "task_id_": "VARCHAR",
+      "id_": "VARCHAR",
+      "year_": "VARCHAR",
+      "month_": "VARCHAR",
+      "create_time_": "TIMESTAMP"
+    },
+    "t_hpm_project_task_supervise": {
+      "tenant_id_": "VARCHAR",
+      "project_id_": "VARCHAR",
+      "task_id_": "VARCHAR",
+      "id_": "VARCHAR",
+      "delete_flag_": "VARCHAR",
+      "supervise_time_": "TIMESTAMP",
+      "create_time_": "TIMESTAMP",
+      "update_time_": "TIMESTAMP"
+    },
+    "t_hpm_project_performance_member": {
+      "tenant_id_": "VARCHAR",
+      "project_id_": "VARCHAR",
+      "performance_id_": "VARCHAR",
+      "user_id_": "VARCHAR",
+      "user_name_": "VARCHAR",
+      "type_": "VARCHAR",
+      "delete_flag_": "VARCHAR"
+    },
     "t_hpm_project": {
       "tenant_id_": "VARCHAR",
       "delete_flag_": "VARCHAR",
@@ -189,6 +252,12 @@
     }
   },
   "descriptions": {
+    "t_hpm_project_fund_history_catalog": "资金归档目录，date_ 是业务截止日期。创建和最后修改时间用于说明何时形成档案；同项目、阶段、截止日可能需要辨别版本。",
+    "t_hpm_project_fund_history": "资金归档明细，catalog_id_ 关联本项目阶段的目录，source_id_ 标识被归档的资金节点。年度总额只取一级的归档预算、执行金额，单位万元。与当前资金记录分开。",
+    "t_hpm_project_task_month_progress": "任务按自然年、月登记的进度。年、月、进度都是文本，按同租户、项目、任务、年月检查唯一性和数值有效性。没有删除标记。创建或更新时间晚于月末的行只能说明事后登记。",
+    "t_hpm_project_task_feedback_month": "任务反馈月登记；同一任务在同月可有多行，覆盖按任务去重。创建时间可晚于登记月，没有删除标记。存在登记不证明审核通过或有附件。",
+    "t_hpm_project_task_supervise": "一行一次督办。supervise_time_ 是发生时间，创建与更新时间用于检查登记时点。delete_flag_='0' 为当前有效。",
+    "t_hpm_project_performance_member": "绩效指标与人员的当前分工，type_ 为 0 表示负责人、1 表示参与人，delete_flag_='0' 有效。负责人按项目、指标、人员去重，负责部门由绩效主部门关系确定。",
     "t_hpm_project": "一行一个项目，id_为主键；name_为双高项目/专业群名称。high_flag_='1'为国双高；新库无独立省双高标记字段，不能仅凭high_flag_='0'推断省市级认定。progress_为当前进度，state_的0/1/2/3分别为未启动/已启动/终止/归档。start_time_/end_time_为起止时间，level_name_可能为多值级别文本。delete_flag_='0'有效。",
     "t_hpm_project_stage": "一行一个项目的年度阶段；id_为阶段键，name_通常是年份，按用户年度精确匹配。同名年度在不同项目有不同阶段键。start_time_/end_time_为阶段起止时间；current_flag_的1/0表示当前/非当前；delete_flag_='0'有效。",
     "t_hpm_project_module": "项目模块配置，须检查有效配置数量及开关是否冲突。task_flag_/fund_flag_/performance_flag_为模块开关；performance_stage_flag_的1/0表示绩效按阶段/不按阶段；delete_flag_='0'有效。具体取值范围见查询依赖检查。",
@@ -219,9 +288,16 @@
     "LENGTH",
     "ABS",
     "RANK",
-    "CONCAT"
+    "CONCAT",
+    "SUBSTRING",
+    "SUBDATE",
+    "ADDDATE",
+    "LAST_DAY",
+    "REGEXP_LIKE"
   ],
   "internal_columns": [
-    "tenant_id_"
+    "tenant_id_",
+    "catalog_id_",
+    "source_id_"
   ]
 }

@@ -1,7 +1,7 @@
 {
   "source_key": "schoolDoubleHigh",
   "name": "校双高数据库",
-  "version": 2,
+  "version": 3,
   "enabled": true,
   "domains": {
     "hpm": {

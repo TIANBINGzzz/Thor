@@ -45,8 +45,8 @@ class AssetContractTests(unittest.TestCase):
                     self.assertTrue(spec['blockers'])
                 for dependency in spec.get('requires_queries',[]) + spec.get('candidate_queries',[]):
                     self.assertIn(dependency,self.specs)
-        self.assertEqual(len(files),28)
-        self.assertEqual({p.name for p in BASE.iterdir()}, {'projects.yaml','tasks.yaml','performance.yaml','funds.yaml'})
+        self.assertEqual(len(files),40)
+        self.assertEqual({p.name for p in BASE.iterdir()}, {'projects.yaml','tasks.yaml','monthly_tasks.yaml','performance.yaml','funds.yaml'})
         self.assertIn('performance_latest_feedback', self.specs)
 
     def test_catalog_and_18_question_coverage(self):
@@ -66,8 +66,8 @@ class AssetContractTests(unittest.TestCase):
             self.assertTrue({entity['id_field'],entity['name_field']} <= output)
 
     def test_schema_has_verified_types_and_no_duplicate_workflow_binding(self):
-        self.assertEqual(len(self.tables),13)
-        self.assertEqual(sum(map(len,self.tables.values())),160)
+        self.assertEqual(len(self.tables),19)
+        self.assertEqual(sum(map(len,self.tables.values())),211)
         self.assertNotIn('province_high_flag_', self.tables['t_hpm_project'])
         self.assertNotIn('UNKNOWN',{kind for table in self.tables.values() for kind in table.values()})
         for capability in ('national-excellence-data-qa','document-writing'):

@@ -12,7 +12,7 @@ parameters:
     - 'null'
     required: true
     origin: user_intent
-    description: 项目年度阶段原名，先查stage_catalog，2026与2026年不互换；允许null的范围见指标校验。
+    description: 项目年度阶段原名，先查stage_catalog，2026与2026年不互换。同一项目有多个有效同名阶段时任务年度查询拒绝执行；允许null的范围见指标校验。
   start_date:
     type:
     - string
@@ -84,6 +84,34 @@ parameters:
     origin: user_intent
     description: national按国双高标记统计；project统计唯一授权项目的全部有效记录，可用于市级项目，不允许学校范围。
 metrics:
+- id: task_stage_ambiguity
+  name: 任务年度阶段重名诊断
+  description: 统计范围内有多个有效同名年度阶段的项目数，供任务统计、目录及反馈查询在同一事务核验。
+  parameters: [project_id, year]
+  grain: selected_task_scope
+  sql: |
+    SELECT COUNT(*) AS ambiguous_project_count
+    FROM (
+      SELECT s.project_id_
+      FROM t_hpm_project_stage s
+      WHERE s.tenant_id_=:tenant_id AND s.delete_flag_='0' AND s.name_=:year
+        AND (:project_id IS NULL OR s.project_id_=:project_id)
+      GROUP BY s.project_id_ HAVING COUNT(*) > 1
+    ) duplicates
+    WHERE :project_id IS NOT NULL OR EXISTS (
+      SELECT 1 FROM t_hpm_project_task t
+      JOIN t_hpm_project_stage selected ON selected.tenant_id_=t.tenant_id_ AND selected.project_id_=t.project_id_
+        AND selected.id_=t.stage_id_ AND selected.name_=:year AND selected.delete_flag_='0'
+      WHERE t.tenant_id_=:tenant_id AND t.project_id_=duplicates.project_id_ AND t.delete_flag_='0'
+        AND t.high_flag_='1'
+    )
+  output:
+  - {name: ambiguous_project_count, description: 项目内所选年度原名匹配多个有效阶段的项目数, type: integer, nullable: false, unit: 个}
+  validation:
+    aliases: [任务年度重名, 任务阶段歧义]
+    rules:
+    - 单项目检查本项目；全校国双高范围只检查所选年度有有效国双高任务的项目，按各项目自身分别核对阶段，不依项目主表标记缩小范围。
+    - 有重名项目时整次年度任务查询停止，先核对stage_catalog；缺少阶段不构成重名，允许传year=null的查询仍读取原全年度范围。
 - id: completed_tasks_without_material
   name: 已完成任务缺已审核附件反馈数量
   description: 统计所选年度所有层级中进度达到100%的任务，以及其中缺少已审核且附件非空反馈的任务数量；不等同于附件内容已核验合格。
@@ -122,6 +150,9 @@ metrics:
     nullable: false
     unit: 条
   validation:
+    requires_queries: &task_stage_dependencies [task_stage_ambiguity]
+    checks: &task_stage_checks
+    - {query_id: task_stage_ambiguity, type: all_rows, allowed: {ambiguous_project_count: [0]}}
     aliases:
     - 已完成无材料
     - 缺支撑材料
@@ -177,6 +208,8 @@ metrics:
     nullable: false
     unit: 条
   validation:
+    requires_queries: *task_stage_dependencies
+    checks: *task_stage_checks
     aliases:
     - 已完成任务总数
     - 全部层级完成数
@@ -269,6 +302,8 @@ metrics:
     nullable: false
     unit: 条
   validation:
+    requires_queries: *task_stage_dependencies
+    checks: *task_stage_checks
     aliases:
     - 一级指标
     - 建设章节
@@ -286,12 +321,112 @@ metrics:
     - start_date
     - end_date
     parameter_schema: *id001
+- id: first_task_point_completion
+  name: 一级任务下属四级任务点完成情况
+  description: 按项目年度一级任务汇总经二、三级父节点归属的四级任务点，返回去重点数、已完成点数、未填进度点数和按点数计算的完成率。
+  parameters:
+  - project_id
+  - year
+  - scope_mode
+  grain: project_stage_first_task
+  sql: |
+    WITH annual_nodes AS (
+      SELECT t.project_id_, t.stage_id_, t.id_, t.parent_id_, t.level_, t.code_, t.name_, t.progress_
+      FROM t_hpm_project_task t
+      WHERE t.tenant_id_=:tenant_id AND t.project_id_=:project_id AND t.delete_flag_='0' AND t.level_ BETWEEN 1 AND 4
+        AND (:scope_mode='project' OR (:scope_mode='national' AND t.high_flag_='1'))
+        AND t.stage_id_=(
+          SELECT MIN(s.id_) FROM t_hpm_project_stage s
+          WHERE s.tenant_id_=:tenant_id AND s.project_id_=:project_id AND s.delete_flag_='0' AND s.name_=:year
+          HAVING COUNT(*)=1
+        )
+    ), point_counts AS (
+      SELECT root.project_id_, root.stage_id_, root.id_, root.code_, root.name_,
+             COUNT(DISTINCT point.id_) AS point_count,
+             COUNT(DISTINCT CASE WHEN point.progress_ >= 100 THEN point.id_ END) AS completed_point_count,
+             COUNT(DISTINCT CASE WHEN point.progress_ IS NULL THEN point.id_ END) AS missing_progress_count
+      FROM annual_nodes root
+      LEFT JOIN annual_nodes second_node ON second_node.project_id_=root.project_id_ AND second_node.stage_id_=root.stage_id_
+        AND second_node.parent_id_=root.id_ AND second_node.level_=2
+      LEFT JOIN annual_nodes third_node ON third_node.project_id_=second_node.project_id_ AND third_node.stage_id_=second_node.stage_id_
+        AND third_node.parent_id_=second_node.id_ AND third_node.level_=3
+      LEFT JOIN annual_nodes point ON point.project_id_=third_node.project_id_ AND point.stage_id_=third_node.stage_id_
+        AND point.parent_id_=third_node.id_ AND point.level_=4
+      WHERE root.level_=1
+      GROUP BY root.project_id_, root.stage_id_, root.id_, root.code_, root.name_
+    )
+    SELECT project_id_ AS project_id, stage_id_ AS stage_id, id_ AS first_task_id,
+           code_ AS section_code, name_ AS section_name, point_count, completed_point_count, missing_progress_count,
+           ROUND(100.0 * completed_point_count / NULLIF(point_count, 0), 2) AS completion_rate
+    FROM point_counts ORDER BY project_id_, stage_id_, CAST(code_ AS UNSIGNED), id_
+  output:
+  - name: project_id
+    description: 项目键
+    type: string
+    nullable: false
+    visibility: internal_only
+  - name: stage_id
+    description: 年度阶段键
+    type: string
+    nullable: false
+    visibility: internal_only
+  - name: first_task_id
+    description: 一级任务键
+    type: string
+    nullable: false
+    visibility: internal_only
+  - name: section_code
+    description: 一级任务业务编码
+    type: string
+    nullable: true
+  - name: section_name
+    description: 一级任务名称
+    type: string
+    nullable: true
+  - name: point_count
+    description: 归属该一级任务的去重四级任务点数
+    type: integer
+    nullable: false
+    unit: 个
+  - name: completed_point_count
+    description: 当前进度达到或超过100%的四级任务点数
+    type: integer
+    nullable: false
+    unit: 个
+  - name: missing_progress_count
+    description: 归属该一级任务但当前进度未填的四级点数
+    type: integer
+    nullable: false
+    unit: 个
+  - name: completion_rate
+    description: 已完成点数占全部归属点数的百分比；无四级点时为空
+    type: number
+    nullable: true
+    unit: '%'
+  validation:
+    requires_queries: *task_stage_dependencies
+    checks: *task_stage_checks
+    aliases:
+    - 一级任务点完成率
+    - 建设任务点数
+    - 四级任务点完成情况
+    rules:
+    - 绑定单项目，先用stage_catalog按原名唯一确认年度阶段；项目内缺少或重复匹配阶段均无有效范围，不能报零。四层节点均须属于同一租户、项目和阶段，国双高模式各层均要求国双高标记。
+    - 仅沿1→2→3→4的直接父子链计四级点。缺下级的一级任务保留为0点、完成率为空；无一级任务则无行。孤立或跳级的四级点可用task_tree核实，不分摊到任何一级任务。
+    - 完成认定取查询时四级任务主表的当前进度，达到100%即完成；未填计入点数且单列，不计已完成。回溯年度时披露采集时点，不能据此认定年末实绩。
+    required_values:
+    - year
+    parameter_schema:
+      properties:
+        project_id: {type: string, minLength: 1}
+      required: [project_id]
 - id: task_department_candidates
   name: 任务主部门名称候选
-  description: 从有效双高年度任务的主部门解析业务名称，保留同名不同部门及名称版本。
+  description: 从有效双高年度任务解析牵头主部门，保留同名不同部门及名称版本；可用已解析任务引用查询该任务的全部主部门。
   parameters:
   - name_pattern
   - project_id
+  - task_id
   - year
   - scope_mode
   grain: main_department_name
@@ -309,6 +444,7 @@ metrics:
           AND s.project_id_ = t.project_id_ AND s.id_ = t.stage_id_
           AND s.delete_flag_ = '0' AND s.name_ = :year
       )) AND o.main_org_id_ IS NOT NULL AND o.main_org_id_ <> ''
+      AND (:task_id IS NULL OR t.id_ = :task_id)
       AND (:name_pattern IS NULL OR o.main_org_name_ LIKE :name_pattern)
     ORDER BY o.main_org_name_, o.main_org_id_
   output:
@@ -322,18 +458,22 @@ metrics:
     type: string
     nullable: true
   validation:
+    requires_queries: *task_stage_dependencies
+    checks: *task_stage_checks
     aliases:
     - 牵头部门
     - 任务负责部门
+    - 任务明细牵头部门
     rules:
     - scope_mode=national沿用国双高口径；project仅统计已授权单项目，不按国双高标记排除其记录，不扩大授权或合并不同项目。
     - 国双高模式按任务自身 high_flag_=1；单项目模式不筛此标记，纯任务不由项目标记反向过滤
     - 当前库中所选阶段的当前进度；不是历史截止日快照
-    - 仅在唯一主部门键且名称无冲突时继续；不能用 LIMIT 1 选首条
+    - 按名称定位单个部门时须唯一命中主部门键且名称无冲突；不能用 LIMIT 1 选首条
+    - 年度三级任务明细按task_tree定位任务，绑定同项目的任务引用后逐任务列示所有主部门；无关联则部门留空。负责人由task_members绑定同任务与member_type=0查询。
     parameter_schema: *id001
 - id: task_department_metrics
   name: 牵头部门任务统计与排名
-  description: 按项目、任务与牵头主部门去重，统计指定层级的任务数、已完成数、平均进度、按条数完成率及进度排名。
+  description: 统计指定层级各牵头部门的任务数、已完成数、平均进度、完成率和进度排名，并给出所选部门共同覆盖的去重合计。
   parameters:
   - level
   - main_org_id
@@ -369,11 +509,19 @@ metrics:
              ROUND(AVG(COALESCE(progress_, 0)), 2) AS avg_progress,
              ROUND(100.0 * COUNT(CASE WHEN progress_ >= 100 THEN 1 END) / NULLIF(COUNT(*), 0), 2) AS completion_rate
       FROM org_task GROUP BY department_id
+    ), covered_tasks AS (
+      SELECT DISTINCT project_id_, id_, progress_ FROM org_task
+    ), coverage AS (
+      SELECT COUNT(*) AS covered_task_count,
+             COUNT(CASE WHEN progress_ >= 100 THEN 1 END) AS covered_completed_count
+      FROM covered_tasks
     )
     SELECT department_id, department_name, max_task_name_variants, department_name_variants,
            task_count, completed_count, avg_progress, completion_rate,
-           RANK() OVER (ORDER BY avg_progress DESC) AS progress_rank
-    FROM metrics ORDER BY progress_rank, department_id
+           RANK() OVER (ORDER BY avg_progress DESC) AS progress_rank,
+           covered_task_count, covered_completed_count,
+           ROUND(100.0 * covered_completed_count / NULLIF(covered_task_count, 0), 2) AS covered_completion_rate
+    FROM metrics CROSS JOIN coverage ORDER BY progress_rank, department_id
   output:
   - name: department_id
     description: 主部门内部键
@@ -418,7 +566,24 @@ metrics:
     description: 平均进度降序并列排名
     type: integer
     nullable: false
+  - name: covered_task_count
+    description: 所选部门共同覆盖的去重任务数，各行相同
+    type: integer
+    nullable: false
+    unit: 条
+  - name: covered_completed_count
+    description: 所选部门共同覆盖的去重已完成任务数，各行相同
+    type: integer
+    nullable: false
+    unit: 条
+  - name: covered_completion_rate
+    description: 去重已完成数占所选部门去重任务数的百分比，各行相同
+    type: number
+    nullable: true
+    unit: '%'
   validation:
+    requires_queries: *task_stage_dependencies
+    checks: *task_stage_checks
     aliases:
     - 部门任务
     - 部门排名
@@ -430,6 +595,7 @@ metrics:
     - 已完成 progress_>=100，不按 state_ 排除；NULL 进度按0纳入均值，本查询不单独返回未填报数
     - 层级必须显式绑定；统计全部牵头部门覆盖时取所有层级，比较部门任务进度时按已确认的同一层级计算
     - 同一任务可分属多个部门，各部门计数不可直接相加作为全校任务数
+    - 年度部门表绑定level=3，合计取一行covered_*，只包括有有效主部门键的任务。全部三级任务（含未分配部门）的总体进度用task_progress_summary同范围计算。
     - 牵头部门数取结果部门行数，无已完成任务的部门数取 completed_count=0 的部门行数；未关联任何任务的部门不在此集合
     - 两个名称版本列必须<=1，否则名称不得静默使用
     - task_count>0；0<=completed_count<=task_count
@@ -521,6 +687,8 @@ metrics:
     type: integer
     nullable: false
   validation:
+    requires_queries: *task_stage_dependencies
+    checks: *task_stage_checks
     aliases:
     - 任务反馈
     - 建设成效
@@ -573,6 +741,8 @@ metrics:
     nullable: false
     unit: 条
   validation:
+    requires_queries: *task_stage_dependencies
+    checks: *task_stage_checks
     aliases:
     - 各级任务数量
     - 任务层级数量
@@ -646,6 +816,8 @@ metrics:
     nullable: false
     unit: 条
   validation:
+    requires_queries: *task_stage_dependencies
+    checks: *task_stage_checks
     aliases:
     - 任务负责人
     - 任务参与人
@@ -655,7 +827,7 @@ metrics:
     parameter_schema: *id001
 - id: task_progress_summary
   name: 任务进度与阈值统计
-  description: 按指定层级汇总任务平均进度、按条数完成率、达到阈值和零或未填报数量，并判断任务是否全部严格超过100%；层级由调用方显式指定。
+  description: 按显式层级汇总任务当前平均进度、按条数完成率、年度常用进度分档及自选阈值数量，分别披露零进度、未填报和负值，并判断是否全部严格超过100%。
   parameters:
   - level
   - project_id
@@ -674,7 +846,12 @@ metrics:
            COUNT(CASE WHEN t.progress_ IS NULL THEN 1 END) AS missing_progress_count,
            COUNT(CASE WHEN t.progress_ > 100 THEN 1 END) AS above_100_count,
            CASE WHEN COUNT(*) = 0 OR COUNT(t.progress_) < COUNT(*) THEN NULL
-                WHEN MIN(t.progress_) > 100 THEN 1 ELSE 0 END AS all_above_100
+                WHEN MIN(t.progress_) > 100 THEN 1 ELSE 0 END AS all_above_100,
+           COUNT(CASE WHEN t.progress_ >= 70 AND t.progress_ < 100 THEN 1 END) AS high_progress_count,
+           COUNT(CASE WHEN t.progress_ > 30 AND t.progress_ < 70 THEN 1 END) AS mid_progress_count,
+           COUNT(CASE WHEN t.progress_ > 0 AND t.progress_ <= 30 THEN 1 END) AS low_progress_count,
+           COUNT(CASE WHEN t.progress_ = 0 THEN 1 END) AS zero_progress_count,
+           COUNT(CASE WHEN t.progress_ < 0 THEN 1 END) AS negative_progress_count
     FROM t_hpm_project_task t WHERE t.tenant_id_ = :tenant_id AND t.delete_flag_ = '0' AND ((:scope_mode='national' AND t.high_flag_='1') OR (:scope_mode='project' AND t.project_id_=:project_id))
       AND t.stage_id_ IS NOT NULL
       AND (:project_id IS NULL OR t.project_id_ = :project_id)
@@ -734,7 +911,34 @@ metrics:
     description: 全部严格超过100为1，否则0；无任务或存在未填报为null
     type: integer
     nullable: true
+  - name: high_progress_count
+    description: 当前进度达到70%但不足100%的任务数
+    type: integer
+    nullable: false
+    unit: 条
+  - name: mid_progress_count
+    description: 当前进度高于30%且低于70%的任务数
+    type: integer
+    nullable: false
+    unit: 条
+  - name: low_progress_count
+    description: 当前进度高于0且不高于30%的任务数
+    type: integer
+    nullable: false
+    unit: 条
+  - name: zero_progress_count
+    description: 当前进度已填且恰为0的任务数
+    type: integer
+    nullable: false
+    unit: 条
+  - name: negative_progress_count
+    description: 当前进度为负、需核实的任务数
+    type: integer
+    nullable: false
+    unit: 条
   validation:
+    requires_queries: *task_stage_dependencies
+    checks: *task_stage_checks
     aliases:
     - 三级任务
     - 任务完成情况
@@ -742,6 +946,7 @@ metrics:
     - 任务完成率
     - 任务阈值
     - 年度三级任务数量与平均进度
+    - 年度三级任务进度分档
     rules:
     - scope_mode=national沿用国双高口径；project仅统计已授权单项目，不按国双高标记排除其记录，不扩大授权或合并不同项目。
     - 国双高模式按任务自身 high_flag_=1；单项目模式不筛此标记，纯任务不由项目标记反向过滤
@@ -753,6 +958,8 @@ metrics:
     - completed_count介于0和task_count减missing_progress_count之间；above_100_count介于0和completed_count之间
     - avg_progress为未填进度按0计算的算术平均值；completion_rate为completed_count除以task_count乘100，均保留两位小数
     - all_above_100在无任务或有未填报时为null；否则仅当above_100_count等于task_count时为1
+    - 年度分档绑定level=3及stage_catalog在本项目唯一确认的阶段原名；completed_count与高、中、低三档、已填零值、未填和负值互斥且合计为task_count。各档占比为该档数量/task_count×100，保留两位小数，空分母留空。
+    - 零值与未填合计用zero_or_missing_count并披露missing_progress_count。年度原表的末档还会纳入负值，复算时加negative_progress_count并单列待核。threshold=70时threshold_count含已完成及高档任务，自选阈值不改变固定分档。
     parameter_schema: *id001
 - id: task_project_candidates
   name: 任务口径项目候选
@@ -803,6 +1010,8 @@ metrics:
     nullable: false
     unit: 条
   validation:
+    requires_queries: *task_stage_dependencies
+    checks: *task_stage_checks
     aliases:
     - 任务所属项目
     rules:
@@ -855,6 +1064,8 @@ metrics:
     nullable: false
     unit: 条
   validation:
+    requires_queries: *task_stage_dependencies
+    checks: *task_stage_checks
     aliases:
     - 项目标记不一致
     - 任务范围诊断
@@ -931,6 +1142,8 @@ metrics:
     nullable: true
     unit: '%'
   validation:
+    requires_queries: *task_stage_dependencies
+    checks: *task_stage_checks
     aliases:
     - 任务树
     - 任务目标

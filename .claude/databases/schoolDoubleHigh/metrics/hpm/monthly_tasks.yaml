@@ -1,0 +1,280 @@
+parameters:
+  project_id:
+    type: string
+    required: true
+    origin: authorized_resolution
+    description: 本轮唯一解析的项目，须绑定项目范围。
+  year:
+    type: string
+    minLength: 1
+    required: true
+    origin: user_intent
+    description: stage_catalog 中该项目唯一的建设阶段原名，与自然年月分别选择。
+  month_start:
+    type: string
+    format: date
+    pattern: '^[1-9][0-9]{3}-[0-9]{2}-01$'
+    required: true
+    origin: user_intent
+    description: 报告自然月的第一天，以业务库时区计算月界。
+  breakdown:
+    type: string
+    enum: [project, department, task]
+    required: true
+    origin: user_intent
+    description: 输出项目、主部门或逐任务视图，都使用同一份月登记。
+  main_org_id:
+    type: [string, 'null']
+    required: true
+    origin: authorized_resolution
+    description: 已解析的任务主部门；空值统计项目范围。
+  start_date:
+    type: string
+    format: date
+    required: true
+    origin: user_intent
+    description: 发生窗口起日，包含当天。
+  end_date:
+    type: string
+    format: date
+    required: true
+    origin: user_intent
+    description: 发生窗口止日，不含当天。
+metrics:
+- id: task_month_progress
+  name: 三级任务月进度分档、部门与环比复算
+  description: 按当前阶段名册对照本月和上一自然月的任务进度登记，支持项目、部门和任务视图。显示覆盖与月末后登记；历史正式简报须另核当时名册和生效版本。
+  parameters: [project_id, year, month_start, breakdown]
+  grain: selected_roster_group_progress_band
+  sql: |
+    WITH stage AS (
+      SELECT MIN(s.id_) AS stage_key, MIN(s.start_time_) AS stage_start, MIN(s.end_time_) AS stage_end
+      FROM t_hpm_project_stage s
+      JOIN t_hpm_project p ON p.tenant_id_=s.tenant_id_ AND p.id_=s.project_id_ AND p.delete_flag_='0'
+      WHERE s.tenant_id_=:tenant_id AND s.project_id_=:project_id AND s.name_=:year AND s.delete_flag_='0'
+      HAVING COUNT(*)=1
+        AND (MIN(s.start_time_) IS NULL OR MIN(s.start_time_)<ADDDATE(LAST_DAY(:month_start),1))
+        AND (MIN(s.end_time_) IS NULL OR MIN(s.end_time_)>=:month_start)
+    ), roster AS (
+      SELECT t.id_ AS task_key, t.code_ AS task_code, t.name_ AS task_name, s.stage_start, s.stage_end
+      FROM t_hpm_project_task t JOIN stage s ON s.stage_key=t.stage_id_
+      WHERE t.tenant_id_=:tenant_id AND t.project_id_=:project_id AND t.level_=3 AND t.delete_flag_='0'
+    ), periods AS (
+      SELECT 1 AS is_current, :month_start AS period_day, ADDDATE(LAST_DAY(:month_start),1) AS cutoff
+      UNION ALL SELECT 0, SUBDATE(:month_start,1), :month_start
+    ), snapshots AS (
+      SELECT r.task_key, d.is_current, COUNT(m.id_) AS snapshot_count,
+             CASE WHEN COUNT(m.id_)=1 THEN MAX(CASE WHEN TRIM(m.progress_) REGEXP '^[0-9]{1,18}([.][0-9]{1,6})?$'
+               THEN CAST(TRIM(m.progress_) AS DECIMAL(24,6)) END) END AS progress_value,
+             MAX(CASE WHEN m.create_time_<d.cutoff AND m.update_time_>=m.create_time_ AND m.update_time_<d.cutoff
+                      THEN 1 ELSE 0 END) AS known_by_cutoff
+      FROM roster r CROSS JOIN periods d
+      LEFT JOIN t_hpm_project_task_month_progress m
+        ON m.tenant_id_=:tenant_id AND m.project_id_=:project_id AND m.task_id_=r.task_key
+        AND (r.stage_start IS NULL OR r.stage_start<d.cutoff)
+        AND (r.stage_end IS NULL OR SUBSTR(r.stage_end,1,7)>=SUBSTR(d.period_day,1,7))
+        AND m.year_=SUBSTR(d.period_day,1,4)
+        AND (m.month_=SUBSTR(d.period_day,6,2) OR
+             (SUBSTR(d.period_day,6,1)='0' AND m.month_=SUBSTR(d.period_day,7,1)))
+      GROUP BY r.task_key, d.is_current
+    ), threshold_value AS (
+      SELECT CASE WHEN SUBSTR(:month_start,6,2)<='02' THEN 10 WHEN SUBSTR(:month_start,6,2)<='04' THEN 20
+                  WHEN SUBSTR(:month_start,6,2)<='06' THEN 30 WHEN SUBSTR(:month_start,6,2)<='08' THEN 40
+                  ELSE 50 END AS low_limit
+    ), classified AS (
+      SELECT s.task_key, s.is_current, s.snapshot_count, s.progress_value, s.known_by_cutoff, v.low_limit,
+             CASE WHEN s.progress_value>=100 THEN 'completed' WHEN s.progress_value>=70 THEN 'high'
+                  WHEN s.progress_value>v.low_limit THEN 'middle' WHEN s.progress_value>0 THEN 'low'
+                  WHEN s.progress_value=0 THEN 'zero' END AS progress_band
+      FROM snapshots s CROSS JOIN threshold_value v
+    ), membership AS (
+      SELECT r.task_key, CASE WHEN :breakdown='task' THEN r.task_key ELSE '' END AS group_key,
+             CASE WHEN :breakdown='task' THEN r.task_name ELSE '项目合计' END AS group_name,
+             CASE WHEN :breakdown='task' THEN r.task_name ELSE '项目合计' END AS max_name,
+             CASE WHEN :breakdown='task' THEN r.task_code END AS task_code
+      FROM roster r WHERE :breakdown IN ('project','task')
+      UNION ALL
+      SELECT r.task_key, o.main_org_id_, MIN(NULLIF(TRIM(o.main_org_name_),'')), MAX(NULLIF(TRIM(o.main_org_name_),'')), NULL
+      FROM roster r JOIN t_hpm_project_task_org o ON o.tenant_id_=:tenant_id AND o.project_id_=:project_id AND o.task_id_=r.task_key
+      WHERE :breakdown='department' AND NULLIF(TRIM(o.main_org_id_),'') IS NOT NULL
+      GROUP BY r.task_key, o.main_org_id_
+    ), bands AS (
+      SELECT 'all' AS band UNION ALL SELECT 'completed' UNION ALL SELECT 'high'
+      UNION ALL SELECT 'middle' UNION ALL SELECT 'low' UNION ALL SELECT 'zero'
+    ), measures AS (
+      SELECT g.group_key, CASE WHEN MIN(g.group_name)=MAX(g.max_name) THEN MIN(g.group_name) END AS group_name,
+             MAX(g.task_code) AS task_code, c.is_current,
+             MAX(c.low_limit) AS low_limit, b.band, COUNT(*) AS roster_count, COUNT(c.progress_value) AS observed_count,
+             COUNT(CASE WHEN c.snapshot_count=0 THEN 1 END) AS missing_count,
+             COUNT(CASE WHEN c.snapshot_count>1 THEN 1 END) AS duplicate_count,
+             COUNT(CASE WHEN c.snapshot_count=1 AND c.progress_value IS NULL THEN 1 END) AS invalid_count,
+             COUNT(CASE WHEN c.progress_value IS NOT NULL AND c.known_by_cutoff=0 THEN 1 END) AS cutoff_unconfirmed_count,
+             CASE WHEN COUNT(c.progress_value)=COUNT(*) THEN
+               COUNT(CASE WHEN b.band='all' OR b.band=c.progress_band THEN 1 END) END AS count_in_band,
+             CASE WHEN b.band='all' AND COUNT(c.progress_value)=COUNT(*) THEN AVG(c.progress_value) END AS average_progress,
+             CASE WHEN :breakdown='task' THEN MAX(c.progress_band) END AS task_band
+      FROM membership g JOIN classified c ON c.task_key=g.task_key CROSS JOIN bands b
+      WHERE :breakdown<>'task' OR b.band='all'
+      GROUP BY g.group_key, c.is_current, b.band
+    )
+    SELECT RANK() OVER (ORDER BY a.group_name,a.group_key) AS group_no, a.group_name, a.task_code, a.band,
+           a.low_limit, a.roster_count, a.observed_count, z.observed_count AS previous_observed_count,
+           a.missing_count, a.duplicate_count, a.invalid_count, a.cutoff_unconfirmed_count,
+           z.cutoff_unconfirmed_count AS previous_cutoff_unconfirmed_count,
+           a.count_in_band, z.count_in_band AS previous_count_in_band, a.count_in_band-z.count_in_band AS net_change,
+           ROUND(100.0*a.count_in_band/NULLIF(a.roster_count,0),2) AS share_pct,
+           ROUND(a.average_progress,2) AS average_progress, ROUND(z.average_progress,2) AS previous_average_progress,
+           ROUND(a.average_progress-z.average_progress,2) AS average_change_points,
+           a.task_band AS current_task_band, z.task_band AS previous_task_band
+    FROM measures a JOIN measures z ON z.group_key=a.group_key AND z.band=a.band AND z.is_current=0
+    WHERE a.is_current=1 ORDER BY a.group_name, a.group_key, a.band
+  output:
+  - {name: group_no, type: integer, nullable: false, description: 本次结果内的组序号，同名对象按序号区分}
+  - {name: group_name, type: string, nullable: true, description: 项目合计、当前主部门名或任务名；部门名冲突留空}
+  - {name: task_code, type: string, nullable: true, description: 逐任务视图的任务编码}
+  - {name: band, type: string, nullable: false, description: all 为合计；completed、high、middle、low、zero 为五个互斥进度档}
+  - {name: low_limit, type: integer, nullable: false, description: 本报告月采用的低档上限百分数；两期一致}
+  - {name: roster_count, type: integer, nullable: false, description: 该视图当前名册内的三级任务数}
+  - {name: observed_count, type: integer, nullable: false, description: 报告月唯一且进度可读的任务数}
+  - {name: previous_observed_count, type: integer, nullable: false, description: 同一名册在上一自然月的可读任务数}
+  - {name: missing_count, type: integer, nullable: false, description: 报告月没有月记录的任务数}
+  - {name: duplicate_count, type: integer, nullable: false, description: 报告月有多行的任务数}
+  - {name: invalid_count, type: integer, nullable: false, description: 报告月单行进度为空或无法可靠转换的任务数}
+  - {name: cutoff_unconfirmed_count, type: integer, nullable: false, description: 可读行中创建和最后修改未能同时证明月末已登记的任务数}
+  - {name: previous_cutoff_unconfirmed_count, type: integer, nullable: false, description: 上月可读行中未能证明月末已登记的任务数}
+  - {name: count_in_band, type: integer, nullable: true, description: 报告月此档登记任务数；覆盖不全即为空}
+  - {name: previous_count_in_band, type: integer, nullable: true, description: 同名册、同阈值的上月档内数；覆盖不全即为空}
+  - {name: net_change, type: integer, nullable: true, description: 本月减上月的档内净增减项数}
+  - {name: share_pct, type: number, nullable: true, description: 档内数占同范围名册的百分比}
+  - {name: average_progress, type: number, nullable: true, description: all 行的平均登记进度百分数}
+  - {name: previous_average_progress, type: number, nullable: true, description: all 行的上月平均登记进度百分数}
+  - {name: average_change_points, type: number, nullable: true, description: 本月平均进度减上月平均进度，单位百分点}
+  - {name: current_task_band, type: string, nullable: true, description: 逐任务报告月进度档}
+  - {name: previous_task_band, type: string, nullable: true, description: 逐任务上月按本月阈值重算的进度档}
+  validation:
+    aliases: [月度简报, 进度月报, 月度环比, 进度分档, 历史月份任务进度]
+    rules:
+    - 按唯一授权项目阶段的当前三级任务及主部门关系复算。部门内每项只计一次，跨部门合计用项目视图。阶段缺失、重名或没有三级任务返回无数据。
+    - 月份按业务库时区。当前月须标为未结月。报告月须与阶段已登记起止期相交；上月为上一自然月，超出已知阶段范围时不可比较。阶段缺少日期须另核范围。
+    - 两个月均用报告月阈值：1–2月10、3–4月20、5–6月30、7–8月40、9–12月50。五档依次为进度≥100、70≤进度<100、低档上限<进度<70、0<进度≤低档上限、实填0。
+    - 平均值允许超额。进度须为非负十进制数，至多18位整数和6位小数。缺行、重复、空或异常分开诊断；对应期间任何任务不可读时，该组计数、比率与环比留空。
+    - 按当前名册及两期登记值重算，净增减不代表新增完成。cutoff_unconfirmed_count 只诊断月记录创建/修改时间；即使为零，仍须核验历史任务及部门归属才能出具正式截止数。
+- id: task_month_feedback_coverage
+  name: 四级任务月登记与年内材料覆盖
+  description: 按三级任务统计四级子任务的月反馈登记、未登记及年初至月末的已提交材料，单列迟登或登记时间不明。
+  parameters: [project_id, year, month_start]
+  grain: current_stage_third_level_task
+  sql: |
+    WITH stage AS (
+      SELECT MIN(s.id_) AS stage_key
+      FROM t_hpm_project_stage s
+      JOIN t_hpm_project p ON p.tenant_id_=s.tenant_id_ AND p.id_=s.project_id_ AND p.delete_flag_='0'
+      WHERE s.tenant_id_=:tenant_id AND s.project_id_=:project_id AND s.name_=:year AND s.delete_flag_='0'
+      HAVING COUNT(*)=1
+        AND (MIN(s.start_time_) IS NULL OR MIN(s.start_time_)<ADDDATE(LAST_DAY(:month_start),1))
+        AND (MIN(s.end_time_) IS NULL OR MIN(s.end_time_)>=:month_start)
+    ), registrations AS (
+      SELECT m.task_id_, MIN(m.create_time_) AS first_registered
+      FROM t_hpm_project_task_feedback_month m
+      WHERE m.tenant_id_=:tenant_id AND m.project_id_=:project_id
+        AND m.year_=SUBSTR(:month_start,1,4) AND m.month_ IN (SUBSTR(:month_start,6,2),
+            CASE WHEN SUBSTR(:month_start,6,1)='0' THEN SUBSTR(:month_start,7,1) END)
+      GROUP BY m.task_id_
+    ), children AS (
+      SELECT c.id_ AS task_key, c.parent_id_ AS parent_key,
+             CASE WHEN r.task_id_ IS NOT NULL THEN 1 ELSE 0 END AS registered,
+             CASE WHEN r.first_registered<ADDDATE(LAST_DAY(:month_start),1) THEN 1 ELSE 0 END AS registered_by_cutoff,
+             EXISTS (SELECT 1 FROM t_hpm_project_task_feedback f
+                     WHERE f.tenant_id_=c.tenant_id_ AND f.project_id_=c.project_id_ AND f.task_id_=c.id_
+                       AND f.delete_flag_='0' AND f.state_='1' AND NULLIF(TRIM(f.attachment_),'') IS NOT NULL
+                       AND TRIM(f.attachment_)<>'[]' AND f.date_>=CONCAT(SUBSTR(:month_start,1,4),'-01-01')
+                       AND f.date_<ADDDATE(LAST_DAY(:month_start),1) AND f.create_time_<ADDDATE(LAST_DAY(:month_start),1)) AS has_material
+      FROM t_hpm_project_task c JOIN stage s ON s.stage_key=c.stage_id_
+      LEFT JOIN registrations r ON r.task_id_=c.id_
+      WHERE c.tenant_id_=:tenant_id AND c.project_id_=:project_id AND c.level_=4 AND c.delete_flag_='0'
+    )
+    SELECT t.code_ AS task_code, t.name_ AS task_name, COUNT(c.task_key) AS child_count,
+           COUNT(CASE WHEN c.registered THEN 1 END) AS month_registered_count,
+           COUNT(CASE WHEN c.registered=0 THEN 1 END) AS month_unregistered_count,
+           COUNT(CASE WHEN c.registered AND c.registered_by_cutoff=0 THEN 1 END) AS registration_after_cutoff_count,
+           COUNT(CASE WHEN c.has_material=0 THEN 1 END) AS ytd_without_material_count
+    FROM t_hpm_project_task t JOIN stage s ON s.stage_key=t.stage_id_
+    LEFT JOIN children c ON c.parent_key=t.id_
+    WHERE t.tenant_id_=:tenant_id AND t.project_id_=:project_id AND t.level_=3 AND t.delete_flag_='0'
+    GROUP BY t.id_, t.code_, t.name_ ORDER BY t.code_, t.id_
+  output:
+  - {name: task_code, type: string, nullable: true, description: 三级任务编码}
+  - {name: task_name, type: string, nullable: true, description: 三级任务名称}
+  - {name: child_count, type: integer, nullable: false, description: 直接下属四级任务数}
+  - {name: month_registered_count, type: integer, nullable: false, description: 当月有登记的四级任务数}
+  - {name: month_unregistered_count, type: integer, nullable: false, description: 当前查询无该月登记的四级任务数}
+  - {name: registration_after_cutoff_count, type: integer, nullable: false, description: 有月登记但无一条可证在月末前创建的四级任务数}
+  - {name: ytd_without_material_count, type: integer, nullable: false, description: 年初至期末已提交的业务反馈中缺当前已通过且有附件记录的四级任务数}
+  validation:
+    aliases: [月报反馈, 本月未反馈, 年内无材料]
+    rules:
+    - 同一四级任务当月多次登记只计一次；一项三级任务无四级子任务时各项为0。月登记本身不证明审核或附件。
+    - 材料以同一任务的业务日期在自然年初至月末、创建时间早于下月初、当前有效并已审核、附件非空为准。晚提交、驳回及无附件不计。
+    - 按实际取数日看到的主表、审核和附件复算。审批生效时间与附件版本未经证明时，不能声称截至当时没有合格材料。
+- id: task_supervision_counts
+  name: 三级任务期间和累计督办次数
+  description: 按督办发生时间、有效记录和唯一项目阶段，分别列出窗口内、截至窗口末累计次数，支持按主部门筛选。
+  parameters: [project_id, year, main_org_id, start_date, end_date]
+  grain: current_stage_third_level_task
+  sql: |
+    WITH stage AS (
+      SELECT MIN(s.id_) AS stage_key, SUBSTR(MIN(s.start_time_),1,10) AS stage_start,
+             ADDDATE(SUBSTR(MIN(s.end_time_),1,10),1) AS stage_end_exclusive
+      FROM t_hpm_project_stage s
+      JOIN t_hpm_project p ON p.tenant_id_=s.tenant_id_ AND p.id_=s.project_id_ AND p.delete_flag_='0'
+      WHERE s.tenant_id_=:tenant_id AND s.project_id_=:project_id AND s.name_=:year AND s.delete_flag_='0'
+      HAVING COUNT(*)=1
+    ), report_window AS (
+      SELECT stage_key, stage_start,
+             CASE WHEN stage_start>:start_date THEN stage_start ELSE :start_date END AS period_start,
+             CASE WHEN stage_end_exclusive<:end_date THEN stage_end_exclusive ELSE :end_date END AS period_end
+      FROM stage WHERE (stage_start IS NULL OR stage_start<:end_date)
+        AND (stage_end_exclusive IS NULL OR stage_end_exclusive>:start_date)
+        AND (stage_start IS NULL OR stage_end_exclusive IS NULL OR stage_start<stage_end_exclusive)
+    )
+    SELECT t.code_ AS task_code, t.name_ AS task_name, w.stage_start AS cumulative_start,
+           w.period_start, w.period_end AS period_end_exclusive,
+           COUNT(CASE WHEN v.supervise_time_>=w.period_start THEN 1 END) AS period_count,
+           COUNT(v.id_) AS cumulative_count,
+           COUNT(CASE WHEN v.id_ IS NOT NULL AND (v.create_time_ IS NULL OR v.create_time_>=w.period_end OR
+                       v.update_time_ IS NULL OR v.update_time_<v.create_time_ OR v.update_time_>=w.period_end) THEN 1 END) AS cutoff_unconfirmed_count
+    FROM t_hpm_project_task t JOIN report_window w ON w.stage_key=t.stage_id_
+    LEFT JOIN t_hpm_project_task_supervise v ON v.tenant_id_=t.tenant_id_ AND v.project_id_=t.project_id_
+      AND v.task_id_=t.id_ AND v.delete_flag_='0' AND v.supervise_time_<w.period_end
+      AND (w.stage_start IS NULL OR v.supervise_time_>=w.stage_start)
+    WHERE t.tenant_id_=:tenant_id AND t.project_id_=:project_id AND t.level_=3 AND t.delete_flag_='0'
+      AND (:main_org_id IS NULL OR EXISTS (SELECT 1 FROM t_hpm_project_task_org o WHERE o.tenant_id_=t.tenant_id_
+           AND o.project_id_=t.project_id_ AND o.task_id_=t.id_ AND o.main_org_id_=:main_org_id))
+    GROUP BY t.id_, t.code_, t.name_, w.stage_start, w.period_start, w.period_end ORDER BY t.code_, t.id_
+  output:
+  - {name: task_code, type: string, nullable: true, description: 三级任务编码}
+  - {name: task_name, type: string, nullable: true, description: 三级任务名称}
+  - {name: cumulative_start, type: string, nullable: true, description: 阶段累计的起日；未登记时按任务可见记录累计}
+  - {name: period_start, type: string, nullable: false, description: 期间与建设阶段相交后的首日，含当天}
+  - {name: period_end_exclusive, type: string, nullable: false, description: 期间与建设阶段相交后的止日，不含当天}
+  - {name: period_count, type: integer, nullable: false, description: 所选起止窗口内发生的有效督办次数}
+  - {name: cumulative_count, type: integer, nullable: false, description: 建设阶段所选任务截至止日之前累计发生的有效督办次数}
+  - {name: cutoff_unconfirmed_count, type: integer, nullable: false, description: 累计记录中无法证明截止前已登记且此后未编辑的条数}
+  validation:
+    aliases: [月报督办, 本期督办, 累计督办]
+    rules:
+    - 以 supervise_time_ 统计，期间取请求窗口和已登记建设阶段的交集，阶段起止自然日均纳入。累计从阶段起日到交集止日之前，全窗口越界无结果；缺阶段起日只表示现有任务可见累计。督办条数和被督办任务数分别表达。
+    - 部门通过任务主部门关系筛选，一个部门内同一任务只计一次；统计全项目时省略部门，不相加各部门值。使用现行任务名册及有效记录，注明事后补录或修改。
+pending:
+  task_month_as_of:
+    name: 正式简报截止时生效的任务进度与部门归属
+    status: needs_definition
+    description: 可按登记月份和现行名册复算；恢复截止日当时对象、进度及归属需要可核验的完整版本。
+    blockers:
+    - 部分月进度记录在月末后创建或更新；任务增删、转部门和重复月记录的当时有效版本尚无完整依据。任意日或闭月正式重出需核对相应版本与完整名册。
+  task_material_as_of:
+    name: 截止时已审核并具备附件的任务材料
+    status: needs_definition
+    description: 当前通过状态及现存附件可以核验，历史时点的终审及附件版本仍待确定。
+    blockers:
+    - 已发现反馈审核日志，须核对多节点终审、撤回或驳回、同刻顺序和当时附件版本；不能以现在的附件和状态填历史。

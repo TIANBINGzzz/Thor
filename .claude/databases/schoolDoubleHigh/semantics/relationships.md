@@ -8,6 +8,8 @@
 | 阶段 | task/performance/fund.stage_id_=stage.id_，同时同项目 | 项目+阶段；同年跨项目不能只取一条阶段 |
 | 任务树 | child.parent_id_=parent.id_，同时同项目、阶段 | 项目+任务；一级→二级→三级，不按名称拼关系 |
 | 任务反馈 | feedback.task_id_=task.id_ | 项目+任务+反馈键；反馈条数不是任务数或成果数 |
+| 任务月进度与月反馈登记 | month_progress / feedback_month 以项目、任务和自然年月关联 | 月进度先核同一任务当月唯一记录；月反馈覆盖按四级任务去重 |
+| 任务督办 | supervise.task_id_=task.id_，事件发生在 supervise_time_ | 项目+任务+督办键；所属部门通过任务主部门关联 |
 | 任务成员 | member.task_id_=task.id_ | 项目+任务+人员+角色 |
 | 任务部门 | org.task_id_=task.id_ | 项目+任务+main_org_id_ |
 | 任务资金 | fund.task_id_=task.id_ | 项目+资金；检查实际关联覆盖，不能猜测归属部门 |
@@ -15,7 +17,9 @@
 | 绩效树 | child.parent_id_=parent.id_；first_item_id_/second_item_id_回溯level_=1/2分类 | 项目+绩效；不通过编码猜关系 |
 | 绩效反馈 | feedback.performance_id_=performance.id_ | 项目+绩效+反馈键；累计值不能跨反馈相加 |
 | 绩效部门 | org.performance_id_=performance.id_ | 项目+绩效+main_org_id_ |
+| 绩效负责人 | performance_member.performance_id_=performance.id_ | 项目+绩效+人员，取有效负责人；多位负责人及多个主部门分别去重 |
 | 资金树 | child.parent_id_=parent.id_ | 项目+资金；金额汇总明确层级及年度 |
+| 资金归档 | fund_history.catalog_id_=fund_history_catalog.id_，同项目、阶段 | 先辨明截止日目录，再按归档来源节点 source_id_ 检查完整性与唯一性 |
 
 部门关系表和任务绩效关系表没有delete_flag_，通过有效主实体筛选。main_org_*是负责主部门，不能与人员所属部门或org_*混用。
 任务performance_ids_、绩效task_ids_是JSON文本弱关联；常规统计使用真实关系表，不使用字符串匹配。

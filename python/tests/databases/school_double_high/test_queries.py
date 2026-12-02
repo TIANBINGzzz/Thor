@@ -1,5 +1,8 @@
 """在内存 SQLite 上验证查询口径；MySQL 字段投影核验单独记录，二者不等同。"""
 from pathlib import Path
+import calendar
+from datetime import date, timedelta
+import re
 import sqlite3
 import sys
 import unittest
@@ -18,23 +21,44 @@ TABLES = {
     'task_org': 'project_id_ TEXT, task_id_ TEXT, main_org_id_ TEXT, main_org_name_ TEXT',
     'task_member': 'project_id_ TEXT, task_id_ TEXT, user_id_ TEXT, user_name_ TEXT, type_ TEXT',
     'member': 'project_id_ TEXT, user_id_ TEXT, user_name_ TEXT, type_ TEXT',
-    'fund': 'id_ TEXT, project_id_ TEXT, stage_id_ TEXT, task_id_ TEXT, level_ INTEGER, ' + ', '.join(
+    'fund': 'id_ TEXT, project_id_ TEXT, stage_id_ TEXT, task_id_ TEXT, parent_id_ TEXT, name_ TEXT, code_ TEXT, level_ INTEGER, ' + ', '.join(
         f'{kind}_{source}_money_ REAL' for kind in ('budget', 'investment', 'execute', 'arrival')
         for source in ('total', 'centre', 'province', 'place', 'organizer', 'enterprise', 'alone')),
     'performance': 'id_ TEXT, project_id_ TEXT, stage_id_ TEXT, parent_id_ TEXT, first_item_id_ TEXT, second_item_id_ TEXT, name_ TEXT, code_ TEXT, level_ INTEGER, high_flag_ TEXT, progress_ REAL, target_value_ TEXT, finish_value_ TEXT, unit_name_ TEXT',
     'task_performance_relation': 'project_id_ TEXT, task_id_ TEXT, performance_id_ TEXT',
     'performance_feedback': 'id_ TEXT, project_id_ TEXT, performance_id_ TEXT, create_time_ TEXT, year_target_value_ TEXT, total_target_value_ TEXT, year_complete_value_ TEXT, total_complete_value_ TEXT, progress_ REAL, total_progress_ REAL, state_ TEXT, content_ TEXT, attachment_ TEXT',
     'performance_org': 'project_id_ TEXT, performance_id_ TEXT, main_org_id_ TEXT, main_org_name_ TEXT',
+    'performance_member': 'project_id_ TEXT, performance_id_ TEXT, user_id_ TEXT, user_name_ TEXT, type_ TEXT',
+    'task_month_progress': 'id_ TEXT, project_id_ TEXT, task_id_ TEXT, year_ TEXT, month_ TEXT, progress_ TEXT, create_time_ TEXT, update_time_ TEXT',
+    'task_feedback_month': 'id_ TEXT, project_id_ TEXT, task_id_ TEXT, year_ TEXT, month_ TEXT, create_time_ TEXT',
+    'task_supervise': 'id_ TEXT, project_id_ TEXT, task_id_ TEXT, supervise_time_ TEXT, create_time_ TEXT, update_time_ TEXT',
+    'fund_history_catalog': 'id_ TEXT, project_id_ TEXT, stage_id_ TEXT, date_ TEXT, create_time_ TEXT, update_time_ TEXT',
+    'fund_history': 'id_ TEXT, project_id_ TEXT, stage_id_ TEXT, catalog_id_ TEXT, source_id_ TEXT, level_ INTEGER, budget_total_money_ REAL, execute_total_money_ REAL, create_time_ TEXT, update_time_ TEXT',
 }
+NO_DELETE_FLAG = {'task_org', 'performance_org', 'task_performance_relation', 'task_month_progress', 'task_feedback_month'}
+
+
+def shift_day(value, days):
+    return (date.fromisoformat(value) + timedelta(days=days)).isoformat() if value else None
+
+
+def last_day(value):
+    if value:
+        day = date.fromisoformat(value)
+        return day.replace(day=calendar.monthrange(day.year, day.month)[1]).isoformat()
 
 
 class QuerySemanticsTests(unittest.TestCase):
     def setUp(self):
         self.db = sqlite3.connect(':memory:')
         self.db.row_factory = sqlite3.Row
+        self.db.create_function('ADDDATE', 2, shift_day)
+        self.db.create_function('SUBDATE', 2, lambda value, days: shift_day(value, -days))
+        self.db.create_function('LAST_DAY', 1, last_day)
+        self.db.create_function('REGEXP', 2, lambda pattern, value: bool(value and re.search(pattern, value)))
+        self.db.create_function('CONCAT', -1, lambda *values: None if None in values else ''.join(map(str, values)))
         for name, columns in TABLES.items():
-            # 两类部门关系表在真实数据库中没有 delete_flag_，测试也不提供它。
-            shared = 'tenant_id_ TEXT' if name.endswith(('_org','_relation')) else COMMON
+            shared = 'tenant_id_ TEXT' if name in NO_DELETE_FLAG else COMMON
             self.db.execute(f'CREATE TABLE t_hpm_project{("_" + name) if name != "project" else ""} ({shared}, {columns})')
         catalog=Catalog().freeze(['schoolDoubleHigh'])
         self.specs = {q['id']:catalog.spec('schoolDoubleHigh','hpm',q['id'])
@@ -44,7 +68,7 @@ class QuerySemanticsTests(unittest.TestCase):
         self.db.close()
 
     def add(self, table, **values):
-        values = {'tenant_id_': 'tenant-a', **({} if table.endswith(('_org','_relation')) else {'delete_flag_': '0'}), **values}
+        values = {'tenant_id_': 'tenant-a', **({} if table in NO_DELETE_FLAG else {'delete_flag_': '0'}), **values}
         physical = 't_hpm_project' + ('_' + table if table != 'project' else '')
         self.db.execute(f'INSERT INTO {physical} ({",".join(values)}) VALUES ({",".join("?" for _ in values)})', list(values.values()))
 
@@ -80,6 +104,94 @@ class QuerySemanticsTests(unittest.TestCase):
         money = self.query('fund_totals')[0]
         self.assertIsNone(money['budget_amount'])
         self.assertIsNone(money['budget_execution_rate'])
+
+    def test_month_progress_recomputes_both_periods_with_one_threshold(self):
+        self.project()
+        self.add('stage', id_='s1', project_id_='p1', name_='建设期')
+        for task, december, january in [('a', '20', '10'), ('b', '70', '101.5'), ('c', '0', '70')]:
+            self.task(task, code_=task, progress_=97)
+            for yr, mo, value, saved in [('2025', '12', december, '2025-12-15'),
+                                         ('2026', '1', january, '2026-02-01' if task == 'b' else '2026-01-28')]:
+                self.add('task_month_progress', id_=yr+task, project_id_='p1', task_id_=task, year_=yr,
+                         month_=mo, progress_=value, create_time_=saved, update_time_=saved)
+            self.add('task_org', project_id_='p1', task_id_=task, main_org_id_='d', main_org_name_='甲部门')
+        self.add('task_org', project_id_='p1', task_id_='b', main_org_id_='d', main_org_name_='甲部门')
+        self.add('task_org', project_id_='p1', task_id_='b', main_org_id_='e', main_org_name_='乙部门')
+        self.add('task_month_progress', id_='foreign', tenant_id_='tenant-b', project_id_='p1', task_id_='a',
+                 year_='2026', month_='01', progress_='100')
+        params = dict(project_id='p1', year='建设期', month_start='2026-01-01')
+        def report(view):
+            return self.query('task_month_progress', breakdown=view, **params)
+        rows = {row['band']: row for row in report('project')}
+        self.assertEqual((rows['completed']['count_in_band'], rows['completed']['net_change']), (1, 1))
+        self.assertEqual((rows['low']['count_in_band'], rows['middle']['previous_count_in_band']), (1, 1))
+        self.assertEqual((rows['all']['roster_count'], rows['all']['cutoff_unconfirmed_count']), (3, 1))
+        self.assertAlmostEqual(rows['all']['average_change_points'], 30.5)
+        departments = {r['group_name']: r for r in report('department') if r['band'] == 'all'}
+        self.assertEqual((departments['甲部门']['roster_count'], departments['乙部门']['roster_count']), (3, 1))
+        tasks = {r['task_code']: r for r in report('task')}
+        self.assertEqual((tasks['b']['current_task_band'], tasks['b']['average_progress']), ('completed', 101.5))
+        self.add('task_month_progress', id_='duplicate', project_id_='p1', task_id_='a', year_='2026',
+                 month_='01', progress_='100', create_time_='2026-01-20')
+        self.task('no-snapshot')
+        self.task('bad')
+        self.add('task_month_progress', id_='bad-record', project_id_='p1', task_id_='bad', year_='2026',
+                 month_='01', progress_='oops')
+        overall = next(r for r in report('project') if r['band'] == 'all')
+        self.assertEqual((overall['missing_count'], overall['duplicate_count'], overall['invalid_count']), (1, 1, 1))
+        self.assertIsNone(overall['count_in_band'])
+        self.assertIsNone(overall['net_change'])
+        self.assertIsNone(overall['average_progress'])
+        self.db.execute("UPDATE t_hpm_project_stage SET start_time_='2026-01-01',end_time_='2026-12-31'")
+        jan = next(r for r in report('project') if r['band'] == 'all')
+        self.assertIsNone(jan['previous_count_in_band'])
+        self.assertEqual(self.query('task_month_progress', breakdown='project', **{**params, 'month_start':'2025-12-01'}), [])
+
+    def test_month_feedback_distinguishes_registration_and_year_to_date_material(self):
+        self.project()
+        self.add('stage', id_='s1', project_id_='p1', name_='建设期')
+        self.task('third')
+        for child in ['one', 'two', 'three']:
+            self.task(child, level_=4, parent_id_='third')
+        for ident, child, submitted in [('a', 'one', '2025-11-30'), ('b', 'one', '2025-11-30'),
+                                        ('c', 'two', '2025-12-01')]:
+            self.add('task_feedback_month', id_=ident, project_id_='p1', task_id_=child,
+                     year_='2025', month_='11', create_time_=submitted)
+        for ident, child, business_day, submitted, state, attachment in [
+            ('a', 'one', '2025-03-01', '2025-11-30', '1', '[1]'),
+            ('b', 'two', '2025-12-01', '2025-11-29', '1', '[1]'),
+            ('c', 'two', '2025-11-29', '2025-12-01', '1', '[1]'),
+            ('d', 'three', '2025-04-01', '2025-04-01', '0', '[1]'),
+            ('e', 'three', '2025-05-01', '2025-05-01', '1', '[]')]:
+            self.add('task_feedback', id_=ident, project_id_='p1', task_id_=child, date_=business_day,
+                     create_time_=submitted, state_=state, attachment_=attachment)
+        row, = self.query('task_month_feedback_coverage', project_id='p1', year='建设期', month_start='2025-11-01')
+        self.assertEqual((row['child_count'], row['month_registered_count'], row['month_unregistered_count']), (3, 2, 1))
+        self.assertEqual((row['registration_after_cutoff_count'], row['ytd_without_material_count']), (1, 2))
+        self.db.execute("UPDATE t_hpm_project_stage SET end_time_='2025-10-31'")
+        self.assertEqual(self.query('task_month_feedback_coverage', project_id='p1', year='建设期', month_start='2025-11-01'), [])
+
+    def test_supervision_interval_and_cumulative_end_at_exclusive_bound(self):
+        self.project()
+        self.add('stage', id_='s1', project_id_='p1', name_='建设期')
+        self.task('a')
+        for ident, day in [('before', '2025-10-31'), ('first', '2025-11-01'), ('end', '2025-12-01')]:
+            self.add('task_supervise', id_=ident, project_id_='p1', task_id_='a', supervise_time_=day,
+                     create_time_=day, update_time_=day)
+        row, = self.query('task_supervision_counts', project_id='p1', year='建设期', main_org_id=None,
+                          start_date='2025-11-01', end_date='2025-12-01')
+        self.assertEqual((row['period_count'], row['cumulative_count']), (1, 2))
+        self.db.execute("UPDATE t_hpm_project_stage SET start_time_='2025-11-01', end_time_='2025-11-20'")
+        self.add('task_supervise', id_='last-day', project_id_='p1', task_id_='a',
+                 supervise_time_='2025-11-20 19:00:00', create_time_='2025-11-20', update_time_='2025-11-20')
+        self.add('task_supervise', id_='after-stage', project_id_='p1', task_id_='a',
+                 supervise_time_='2025-11-21', create_time_='2025-11-21', update_time_='2025-11-21')
+        row, = self.query('task_supervision_counts', project_id='p1', year='建设期', main_org_id=None,
+                          start_date='2025-11-10', end_date='2025-12-01')
+        self.assertEqual((row['period_count'], row['cumulative_count']), (1, 2))
+        self.assertEqual((row['period_start'], row['period_end_exclusive']), ('2025-11-10', '2025-11-21'))
+        self.assertEqual(self.query('task_supervision_counts', project_id='p1', year='建设期', main_org_id=None,
+                                    start_date='2026-05-01', end_date='2026-06-01'), [])
 
     def test_project_resolution_includes_city_projects_without_crossing_scope(self):
         self.project()

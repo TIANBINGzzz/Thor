@@ -43,6 +43,24 @@ parameters:
     required: true
     origin: user_intent
     description: 项目年度阶段原名，先查stage_catalog，2026与2026年不互换；允许null的范围见指标校验。
+  level:
+    type: [integer, 'null']
+    minimum: 3
+    required: true
+    origin: query_binding
+    description: 具体指标层级。3 仅取三级，null 取所有三级及以上指标；同一简报的清单和汇总须相同。
+  completion_filter:
+    type: string
+    enum: [all, reached, not_reached]
+    required: true
+    origin: user_intent
+    description: all 取全清单，reached 取进度达到 100 的指标，not_reached 取低于 100 或进度未填的指标。
+  detail_view:
+    type: string
+    enum: [indicators, with_assignments]
+    required: true
+    origin: user_intent
+    description: indicators 每个指标一行；with_assignments 同次查询逐项列出负责人及主部门，保留未分工指标。
   scope_mode:
     type: string
     required: true
@@ -74,8 +92,8 @@ metrics:
       WHERE perf.tenant_id_ = :tenant_id AND perf.delete_flag_ = '0'
         AND p.tenant_id_ = :tenant_id AND p.delete_flag_ = '0' AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
         AND (:project_id IS NULL OR perf.project_id_ = :project_id)
-        AND ((module.stage_flag = '1' AND perf.stage_id_ IS NOT NULL)
-          OR (module.stage_flag = '0' AND perf.stage_id_ IS NULL)) AND perf.level_ >= 3)
+        AND ((module.stage_flag = '1' AND NULLIF(TRIM(perf.stage_id_), '') IS NOT NULL)
+          OR (module.stage_flag = '0' AND NULLIF(TRIM(perf.stage_id_), '') IS NULL)) AND perf.level_ >= 3)
     SELECT COUNT(*) AS performance_count,
            COUNT(CASE WHEN progress_ >= 100 THEN 1 END) AS reached_count,
            COUNT(CASE WHEN progress_ < 100 OR progress_ IS NULL THEN 1 END) AS not_reached_count,
@@ -175,8 +193,8 @@ metrics:
       WHERE perf.tenant_id_ = :tenant_id AND perf.delete_flag_ = '0'
         AND p.tenant_id_ = :tenant_id AND p.delete_flag_ = '0' AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
         AND (:project_id IS NULL OR perf.project_id_ = :project_id)
-        AND ((module.stage_flag = '1' AND perf.stage_id_ IS NOT NULL)
-          OR (module.stage_flag = '0' AND perf.stage_id_ IS NULL)) AND perf.level_ >= 3), org_performance AS (
+        AND ((module.stage_flag = '1' AND NULLIF(TRIM(perf.stage_id_), '') IS NOT NULL)
+          OR (module.stage_flag = '0' AND NULLIF(TRIM(perf.stage_id_), '') IS NULL)) AND perf.level_ >= 3), org_performance AS (
       SELECT o.main_org_id_ AS department_id, MAX(o.main_org_name_) AS department_name,
              COUNT(DISTINCT o.main_org_name_) AS name_variants,
              perf.project_id_, perf.id_, perf.progress_
@@ -296,8 +314,8 @@ metrics:
         AND p.tenant_id_ = :tenant_id AND p.delete_flag_ = '0'
         AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
         AND (:project_id IS NULL OR perf.project_id_ = :project_id)
-        AND ((module.stage_flag = '1' AND perf.stage_id_ IS NOT NULL)
-          OR (module.stage_flag = '0' AND perf.stage_id_ IS NULL))
+        AND ((module.stage_flag = '1' AND NULLIF(TRIM(perf.stage_id_), '') IS NOT NULL)
+          OR (module.stage_flag = '0' AND NULLIF(TRIM(perf.stage_id_), '') IS NULL))
         AND perf.level_ >= 3
     ), feedback_rows AS (
       SELECT pf.id_ AS feedback_id, perf.project_id_ AS project_id, perf.id_ AS performance_id,
@@ -312,7 +330,7 @@ metrics:
              pf.content_ AS content,
              CASE WHEN pf.attachment_ IS NOT NULL AND pf.attachment_ <> '' AND pf.attachment_ <> '[]' THEN 1 ELSE 0 END AS has_attachment
       FROM performance_scope perf
-      LEFT JOIN t_hpm_project_stage stage ON stage.tenant_id_=:tenant_id
+      LEFT JOIN t_hpm_project_stage stage ON stage.tenant_id_=:tenant_id AND perf.stage_flag='1'
         AND stage.project_id_=perf.project_id_ AND stage.id_=perf.stage_id_ AND stage.delete_flag_='0'
       JOIN t_hpm_project_performance_feedback pf ON pf.tenant_id_ = :tenant_id
         AND pf.project_id_ = perf.project_id_ AND pf.performance_id_ = perf.id_
@@ -460,8 +478,8 @@ metrics:
       WHERE perf.tenant_id_ = :tenant_id AND perf.delete_flag_ = '0'
         AND p.tenant_id_ = :tenant_id AND p.delete_flag_ = '0' AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
         AND (:project_id IS NULL OR perf.project_id_ = :project_id)
-        AND ((module.stage_flag = '1' AND perf.stage_id_ IS NOT NULL)
-          OR (module.stage_flag = '0' AND perf.stage_id_ IS NULL)) AND perf.level_ >= 3)
+        AND ((module.stage_flag = '1' AND NULLIF(TRIM(perf.stage_id_), '') IS NOT NULL)
+          OR (module.stage_flag = '0' AND NULLIF(TRIM(perf.stage_id_), '') IS NULL)) AND perf.level_ >= 3)
     SELECT pf.id_ AS feedback_id, perf.project_id_ AS project_id, perf.id_ AS performance_id,
            perf.name_ AS performance_name, perf.unit_name_ AS current_unit_name, pf.create_time_ AS submitted_at,
            pf.year_target_value_ AS year_target_value, pf.year_complete_value_ AS year_complete_value,
@@ -610,6 +628,29 @@ metrics:
     - scope_mode=national沿用国双高口径；project仅统计已授权单项目，不按国双高标记排除其记录，不扩大授权或合并不同项目。
     - 所有选定项目 module_count=1 且 stage_flag 为 0 或 1；否则拒绝后续绩效统计
     parameter_schema: *id001
+- id: performance_stage_ambiguity
+  name: 绩效统计范围内的年度重名检查
+  description: 按绩效口径选择有效项目，逐项目检查所选年度是否匹配多个有效阶段，供年度汇总和任务绩效关联共用。
+  parameters: [project_id, scope_mode, year]
+  grain: selected_project_scope
+  sql: |
+    SELECT COUNT(*) AS ambiguous_project_count FROM (
+      SELECT p.id_
+      FROM t_hpm_project p
+      JOIN t_hpm_project_stage s ON s.tenant_id_=p.tenant_id_ AND s.project_id_=p.id_ AND s.delete_flag_='0'
+      WHERE p.tenant_id_=:tenant_id AND p.delete_flag_='0' AND s.name_=:year
+        AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
+        AND (:project_id IS NULL OR p.id_=:project_id)
+      GROUP BY p.id_ HAVING COUNT(*)>1
+    ) duplicates
+  output:
+  - {name: ambiguous_project_count, type: integer, nullable: false, description: 所选年度匹配多个有效阶段的项目数}
+  validation:
+    aliases: [绩效年度重名, 绩效阶段消歧]
+    rules:
+    - 绩效按有效项目及项目标记选取范围，同一年份在不同项目各有一条有效阶段时允许跨项目汇总。
+    parameter_schema: *id001
+    required_values: [year]
 - id: performance_stage_summary
   name: 指定年度阶段绩效统计
   description: 仅统计已启用阶段绩效项目的指定年度；未启用时不适用，不以零记录或无阶段绩效补出年度值。
@@ -634,8 +675,7 @@ metrics:
       WHERE perf.tenant_id_ = :tenant_id AND perf.delete_flag_ = '0'
         AND p.tenant_id_ = :tenant_id AND p.delete_flag_ = '0' AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id))
         AND (:project_id IS NULL OR perf.project_id_ = :project_id)
-        AND ((module.stage_flag = '1' AND perf.stage_id_ IS NOT NULL)
-          OR (module.stage_flag = '0' AND perf.stage_id_ IS NULL)) AND perf.level_ >= 3 AND module.stage_flag = '1'
+        AND module.stage_flag='1' AND NULLIF(TRIM(perf.stage_id_), '') IS NOT NULL AND perf.level_>=3
         AND EXISTS (SELECT 1 FROM t_hpm_project_stage s
           WHERE s.tenant_id_ = :tenant_id AND s.tenant_id_ = perf.tenant_id_
             AND s.project_id_ = perf.project_id_ AND s.id_ = perf.stage_id_
@@ -691,7 +731,12 @@ metrics:
     - year 必须明确；阶段当前值仍不是历史快照
     requires_queries:
     - performance_module_status
+    - performance_stage_ambiguity
     checks:
+    - &performance_stage_unique
+      query_id: performance_stage_ambiguity
+      type: all_rows
+      allowed: {ambiguous_project_count: [0]}
     - query_id: performance_module_status
       type: all_rows
       allowed:
@@ -702,6 +747,175 @@ metrics:
     required_values:
     - year
     parameter_schema: *id001
+- id: performance_indicator_details
+  name: 指定范围的已完成和未完成绩效指标清单
+  description: 按同一项目、有效模块、阶段和层级列出当前指标，保留二级分类、目标和完成原文、单位、进度及未填状态；可附负责人和负责主部门。
+  parameters: [project_id, scope_mode, year, level, completion_filter, detail_view]
+  grain: project_period_indicator_or_assignment
+  sql: |
+    WITH report_period AS (
+      SELECT m.project_id_ AS project_id, MIN(s.id_) AS stage_id
+      FROM t_hpm_project_module m
+      JOIN t_hpm_project p ON p.tenant_id_=m.tenant_id_ AND p.id_=m.project_id_ AND p.delete_flag_='0'
+      LEFT JOIN t_hpm_project_stage s ON s.tenant_id_=m.tenant_id_ AND s.project_id_=m.project_id_
+        AND m.performance_stage_flag_='1' AND s.name_=:year AND s.delete_flag_='0' AND NULLIF(TRIM(s.id_),'') IS NOT NULL
+      WHERE m.tenant_id_=:tenant_id AND m.project_id_=:project_id AND m.delete_flag_='0'
+        AND (:scope_mode='project' OR (:scope_mode='national' AND p.high_flag_='1'))
+      GROUP BY m.project_id_
+      HAVING COUNT(*)=1 AND ((MIN(m.performance_stage_flag_)='0' AND :year IS NULL)
+        OR (MIN(m.performance_stage_flag_)='1' AND COUNT(s.id_)=1))
+    ), indicators AS (
+      SELECT rp.project_id, rp.stage_id, perf.id_ AS performance_id,
+             RANK() OVER (ORDER BY perf.code_, perf.id_) AS indicator_number,
+             perf.code_, perf.name_, perf.level_, perf.unit_name_, perf.target_value_, perf.finish_value_, perf.progress_,
+             CASE WHEN perf.level_=3 THEN perf.parent_id_ ELSE perf.second_item_id_ END AS category_id,
+             CASE WHEN perf.progress_>=100 THEN 'reached' ELSE 'not_reached' END AS completion_state
+      FROM report_period rp
+      JOIN t_hpm_project_performance perf ON perf.tenant_id_=:tenant_id AND perf.project_id_=rp.project_id
+        AND (perf.stage_id_=rp.stage_id OR (rp.stage_id IS NULL AND NULLIF(TRIM(perf.stage_id_),'') IS NULL))
+      WHERE perf.delete_flag_='0' AND perf.level_>=3 AND (:level IS NULL OR perf.level_=:level)
+    ), assignments AS (
+      SELECT m.performance_id_ AS performance_id, 'leader' AS kind, m.user_id_ AS subject_id,
+             MAX(NULLIF(TRIM(m.user_name_),'')) AS display_name,
+             COUNT(DISTINCT NULLIF(TRIM(m.user_name_),'')) AS name_variants
+      FROM t_hpm_project_performance_member m
+      WHERE :detail_view='with_assignments' AND m.tenant_id_=:tenant_id AND m.project_id_=:project_id
+        AND m.delete_flag_='0' AND m.type_='0' AND TRIM(m.user_id_)<>''
+      GROUP BY m.performance_id_, m.user_id_
+      UNION ALL
+      SELECT o.performance_id_, 'main_department', o.main_org_id_, MAX(NULLIF(TRIM(o.main_org_name_),'')),
+             COUNT(DISTINCT NULLIF(TRIM(o.main_org_name_),''))
+      FROM t_hpm_project_performance_org o
+      WHERE :detail_view='with_assignments' AND o.tenant_id_=:tenant_id AND o.project_id_=:project_id
+        AND TRIM(o.main_org_id_)<>''
+      GROUP BY o.performance_id_, o.main_org_id_
+    )
+    SELECT i.project_id, i.performance_id, i.indicator_number,
+           CASE WHEN i.stage_id IS NULL THEN 'unstaged' ELSE 'stage' END AS period_type, :year AS stage_name,
+           category.code_ AS category_code, category.name_ AS category_name, i.code_ AS performance_code,
+           i.name_ AS performance_name, i.level_ AS performance_level, i.unit_name_ AS unit_name,
+           i.target_value_ AS target_value, i.finish_value_ AS finish_value, i.progress_ AS current_progress,
+           i.completion_state, CASE WHEN i.progress_ IS NULL THEN 1 ELSE 0 END AS missing_progress,
+           a.kind AS assignment_kind, CASE WHEN a.name_variants=1 THEN a.display_name END AS assignment_name,
+           a.name_variants AS assignment_name_variants
+    FROM indicators i
+    LEFT JOIN t_hpm_project_performance category ON category.tenant_id_=:tenant_id
+      AND category.project_id_=i.project_id AND category.id_=i.category_id AND category.level_=2 AND category.delete_flag_='0'
+      AND (category.stage_id_=i.stage_id OR NULLIF(TRIM(category.stage_id_),'') IS NULL)
+    LEFT JOIN assignments a ON a.performance_id=i.performance_id
+    WHERE :completion_filter='all' OR i.completion_state=:completion_filter
+    ORDER BY i.indicator_number, a.kind, a.subject_id
+  output:
+  - {name: project_id, description: 项目内部键, type: string, nullable: false, visibility: internal_only}
+  - {name: performance_id, description: 绩效内部键, type: string, nullable: false, visibility: internal_only}
+  - {name: indicator_number, description: 同次结果内按业务编码和指标键排定的行号，分工行共用, type: integer, nullable: false}
+  - {name: period_type, description: stage 表示阶段当前值，unstaged 表示未分阶段的当前值, type: string, nullable: false}
+  - {name: stage_name, description: 唯一有效阶段原名，未分阶段为空, type: string, nullable: true}
+  - {name: category_code, description: 所属二级分类编码, type: string, nullable: true}
+  - {name: category_name, description: 所属二级分类名称，分类缺失留空, type: string, nullable: true}
+  - {name: performance_code, description: 指标业务编码, type: string, nullable: true}
+  - {name: performance_name, description: 具体指标名称, type: string, nullable: true}
+  - {name: performance_level, description: 本项实际层级, type: integer, nullable: false}
+  - {name: unit_name, description: 当前登记单位, type: string, nullable: true}
+  - {name: target_value, description: 当前目标原文，可能为定性文字, type: string, nullable: true}
+  - {name: finish_value, description: 当前完成值原文，缺失留空, type: string, nullable: true}
+  - {name: current_progress, description: 当前登记进度原值，未填保留空值, type: number, nullable: true, unit: '%'}
+  - {name: completion_state, description: reached 为进度至少 100，not_reached 包含未填进度, type: string, nullable: false}
+  - {name: missing_progress, description: 进度未填为 1，已填为 0, type: integer, nullable: false}
+  - {name: assignment_kind, description: leader 为负责人，main_department 为负责主部门，未取或未登记为空, type: string, nullable: true}
+  - {name: assignment_name, description: 本关系唯一登记的姓名或主部门名，缺失或冲突留空, type: string, nullable: true}
+  - {name: assignment_name_variants, description: 同一分工身份的非空名称数，超过 1 须核对, type: integer, nullable: true}
+  validation:
+    aliases: [已完成绩效指标清单, 未完成绩效指标清单, 绩效指标负责人和负责部门]
+    rules:
+    - &indicator_period 绑定单项目范围。模块开关为 1 时 year 须唯一匹配该项目的有效阶段原名，指标按阶段原键相等匹配；开关为 0 时 year 传 null，指标阶段键为 NULL、空串或 TRIM 后为空均属无阶段。缺少或重名的阶段以及期间与模块不匹配均无有效范围，不能报零。
+    - &indicator_level 简报写三级指标时清单、项目总计、负责部门均传 level=3；口径为三级及以上时三处均传 null。进度达到 100 计已完成，未达或未填均计未完成，同时保留未填数。
+    - &indicator_history 当前目标和完成值保留原文。阶段说明业务归属；无阶段目标须结合经核实的建设周期才可称五年目标。采集日、阶段名和当前值均不能证明历史截止日当时已审核生效的结果。
+    - indicators 视图逐项对账；with_assignments 视图按同次结果的 indicator_number 归并分工，各负责人、各主部门按身份分别保留，不能按关系行数计指标。同名、同编码不合并。
+    - 负责人仅取本项目绩效成员有效角色 0；主部门仅取绩效与主部门关系。多个负责部门可以共担同一指标，未登记分工不影响项目分母。姓名仅在业务请求获准时使用。
+    - 二级分类须属于指标的同一阶段或为本项目共用的无阶段分类；跨阶段父键保留指标、留空分类。
+    requires_queries: [performance_module_status]
+    checks: &indicator_module_checks
+    - query_id: performance_module_status
+      type: all_rows
+      allowed: {module_count: [1], stage_flag: ['0', '1']}
+    parameter_schema: &indicator_project
+      properties: {project_id: {type: string, minLength: 1}}
+      required: [project_id]
+- id: performance_indicator_summary
+  name: 同范围绩效指标总计和主部门完成情况
+  description: 在同一项目、模块、阶段和具体指标层级内，按清单的进度判定返回项目总计及各主部门的指标数、已完成数、未完成数、未填数、平均进度与按条数完成率。
+  parameters: [project_id, scope_mode, year, level]
+  grain: project_period_total_or_main_department
+  sql: |
+    WITH report_period AS (
+      SELECT m.project_id_ AS project_id, MIN(s.id_) AS stage_id
+      FROM t_hpm_project_module m
+      JOIN t_hpm_project p ON p.tenant_id_=m.tenant_id_ AND p.id_=m.project_id_ AND p.delete_flag_='0'
+      LEFT JOIN t_hpm_project_stage s ON s.tenant_id_=m.tenant_id_ AND s.project_id_=m.project_id_
+        AND m.performance_stage_flag_='1' AND s.name_=:year AND s.delete_flag_='0' AND NULLIF(TRIM(s.id_),'') IS NOT NULL
+      WHERE m.tenant_id_=:tenant_id AND m.project_id_=:project_id AND m.delete_flag_='0'
+        AND (:scope_mode='project' OR (:scope_mode='national' AND p.high_flag_='1'))
+      GROUP BY m.project_id_
+      HAVING COUNT(*)=1 AND ((MIN(m.performance_stage_flag_)='0' AND :year IS NULL)
+        OR (MIN(m.performance_stage_flag_)='1' AND COUNT(s.id_)=1))
+    ), indicators AS (
+      SELECT rp.project_id, rp.stage_id, perf.id_ AS performance_id, perf.progress_ AS progress
+      FROM report_period rp
+      JOIN t_hpm_project_performance perf ON perf.tenant_id_=:tenant_id AND perf.project_id_=rp.project_id
+        AND (perf.stage_id_=rp.stage_id OR (rp.stage_id IS NULL AND NULLIF(TRIM(perf.stage_id_),'') IS NULL))
+      WHERE perf.delete_flag_='0' AND perf.level_>=3 AND (:level IS NULL OR perf.level_=:level)
+    ), groups_by_indicator AS (
+      SELECT rp.project_id, rp.stage_id, i.performance_id, i.progress,
+             NULL AS department_id, NULL AS department_name, 0 AS name_variants
+      FROM report_period rp LEFT JOIN indicators i ON i.project_id=rp.project_id
+      UNION ALL
+      SELECT i.project_id, i.stage_id, i.performance_id, i.progress,
+             o.main_org_id_, MAX(NULLIF(TRIM(o.main_org_name_),'')), COUNT(DISTINCT NULLIF(TRIM(o.main_org_name_),''))
+      FROM indicators i JOIN t_hpm_project_performance_org o ON o.tenant_id_=:tenant_id
+        AND o.project_id_=i.project_id AND o.performance_id_=i.performance_id
+      WHERE TRIM(o.main_org_id_)<>''
+      GROUP BY i.project_id, i.stage_id, i.performance_id, i.progress, o.main_org_id_
+    )
+    SELECT g.project_id, CASE WHEN g.stage_id IS NULL THEN 'unstaged' ELSE 'stage' END AS period_type,
+           :year AS stage_name, CASE WHEN g.department_id IS NULL THEN 'project' ELSE 'main_department' END AS group_kind,
+           g.department_id, CASE WHEN MAX(g.name_variants)<=1 AND COUNT(DISTINCT g.department_name)=1
+                                 THEN MAX(g.department_name) END AS department_name,
+           CASE WHEN MAX(g.name_variants)>1 OR COUNT(DISTINCT g.department_name)>1 THEN 1 ELSE 0 END AS department_name_conflict,
+           COUNT(g.performance_id) AS performance_count, COUNT(CASE WHEN g.progress>=100 THEN 1 END) AS reached_count,
+           COUNT(g.performance_id)-COUNT(CASE WHEN g.progress>=100 THEN 1 END) AS not_reached_count,
+           COUNT(g.performance_id)-COUNT(g.progress) AS missing_progress_count,
+           ROUND(AVG(CASE WHEN g.performance_id IS NOT NULL THEN COALESCE(g.progress,0) END),2) AS avg_progress,
+           ROUND(100.0*COUNT(CASE WHEN g.progress>=100 THEN 1 END)/NULLIF(COUNT(g.performance_id),0),2) AS reached_rate
+    FROM groups_by_indicator g
+    GROUP BY g.project_id, g.stage_id, g.department_id
+    ORDER BY CASE WHEN g.department_id IS NULL THEN 0 ELSE 1 END, department_name, g.department_id
+  output:
+  - {name: project_id, description: 项目内部键, type: string, nullable: false, visibility: internal_only}
+  - {name: period_type, description: stage 为阶段当前值，unstaged 为无阶段当前值, type: string, nullable: false}
+  - {name: stage_name, description: 有效阶段原名，未分阶段为空, type: string, nullable: true}
+  - {name: group_kind, description: project 为项目总计，main_department 为一个负责主部门, type: string, nullable: false}
+  - {name: department_id, description: 部门内部键，项目总计为空, type: string, nullable: true, visibility: internal_only}
+  - {name: department_name, description: 主部门名称，缺失、冲突或项目总计为空, type: string, nullable: true}
+  - {name: department_name_conflict, description: 同部门登记多个名称时为 1，展示前核对, type: integer, nullable: false}
+  - {name: performance_count, description: 本行范围内去重后的具体指标数, type: integer, nullable: false, unit: 条}
+  - {name: reached_count, description: 进度达到 100 的指标数, type: integer, nullable: false, unit: 条}
+  - {name: not_reached_count, description: 进度低于 100 或未填报的指标数, type: integer, nullable: false, unit: 条}
+  - {name: missing_progress_count, description: 未完成指标中进度未填报的数量, type: integer, nullable: false, unit: 条}
+  - {name: avg_progress, description: 当前进度均值，未填按 0 计，无指标为空, type: number, nullable: true, unit: '%'}
+  - {name: reached_rate, description: 已完成指标占本行指标数的百分比，无指标为空, type: number, nullable: true, unit: '%'}
+  validation:
+    aliases: [三级绩效指标总体完成情况, 绩效指标主部门完成汇总, 已完成绩效数为零的部门]
+    rules:
+    - *indicator_period
+    - *indicator_level
+    - *indicator_history
+    - 项目总计包含尚未登记主部门的指标；部门行按项目、指标、负责主部门去重。各部门可共担一项，部门行不相加成项目数。部门数取主部门行数，零完成部门取其中 reached_count=0 的行数。
+    - 同参数的清单 indicators 视图中，all/reached/not_reached 的完整行数分别对账 project 行的 performance_count/reached_count/not_reached_count；未填是未完成的子集。平均进度不封顶，按条数完成率另算。
+    - 范围有效但没有指标时项目总计计数为 0，均值和完成率为空；范围无法定位时无项目总计行。比较不同查询须核对采集期间及结果是否完整。
+    requires_queries: [performance_module_status]
+    checks: *indicator_module_checks
+    parameter_schema: *indicator_project
 - id: performance_tree
   name: 绩效分类树和当前值
   description: 返回校双高绩效分类及具体指标，parent_id_用于树结构；first_item_id_/second_item_id_分类回溯见任务绩效关联查询。此查询不限制年度，不能直接作为年度汇总。
@@ -780,7 +994,7 @@ metrics:
     rules:
     - scope_mode=national沿用国双高口径；project仅统计已授权单项目，不按国双高标记排除其记录，不扩大授权或合并不同项目。
     - 目录数据包含全部节点，不直接聚合；实际取值需 module_status 和模块阶段规则
-    - 沿同项目父键恢复分类路径并检查环和缺父节点；阶段为空的分类可被该项目有阶段实绩节点引用
+    - 沿同项目父键恢复分类路径并检查环和缺父节点；仅同阶段或阶段键为 NULL、空串、TRIM 后为空的项目共用分类可作为父级
     - 不能仅按指标名或编码唯一定位；完成/目标原文不能强制转数值
     parameter_schema: *id001
 - id: task_performance_links
@@ -806,16 +1020,18 @@ metrics:
     LEFT JOIN t_hpm_project_performance p1
       ON p1.tenant_id_=perf.tenant_id_ AND p1.project_id_=perf.project_id_ AND p1.id_=perf.first_item_id_
       AND p1.level_=1 AND p1.delete_flag_='0'
+      AND (p1.stage_id_=perf.stage_id_ OR NULLIF(TRIM(p1.stage_id_),'') IS NULL)
     LEFT JOIN t_hpm_project_performance p2
       ON p2.tenant_id_=perf.tenant_id_ AND p2.project_id_=perf.project_id_ AND p2.id_=perf.second_item_id_
       AND p2.level_=2 AND p2.delete_flag_='0'
+      AND (p2.stage_id_=perf.stage_id_ OR NULLIF(TRIM(p2.stage_id_),'') IS NULL)
     WHERE t.tenant_id_=:tenant_id AND t.delete_flag_='0' AND ((:scope_mode='national' AND t.high_flag_='1') OR (:scope_mode='project' AND t.project_id_=:project_id)) AND t.level_=3
-      AND s.delete_flag_='0' AND s.name_=:year
+      AND s.delete_flag_='0' AND s.name_=:year AND NULLIF(TRIM(s.id_),'') IS NOT NULL
       AND p.delete_flag_='0' AND ((:scope_mode='national' AND p.high_flag_='1') OR (:scope_mode='project' AND p.id_=:project_id)) AND perf.delete_flag_='0' AND perf.level_>=3
       AND (:project_id IS NULL OR t.project_id_=:project_id)
       AND EXISTS (SELECT 1 FROM t_hpm_project_module m
         WHERE m.tenant_id_=p.tenant_id_ AND m.project_id_=p.id_ AND m.delete_flag_='0'
-          AND ((m.performance_stage_flag_='0' AND (perf.stage_id_ IS NULL OR TRIM(perf.stage_id_)=''))
+          AND ((m.performance_stage_flag_='0' AND NULLIF(TRIM(perf.stage_id_),'') IS NULL)
             OR (m.performance_stage_flag_='1' AND perf.stage_id_=t.stage_id_)))
     ORDER BY t.id_, perf.id_
   output:
@@ -877,7 +1093,9 @@ metrics:
     - 跨表或正文引用相同事实前核对对象、期间、新增或累计、单位及统计范围；出现差异保留并查证，不修改样例或反推数据来凑一致
     requires_queries:
     - performance_module_status
+    - performance_stage_ambiguity
     checks:
+    - *performance_stage_unique
     - query_id: performance_module_status
       type: all_rows
       allowed:
@@ -957,11 +1175,12 @@ metrics:
 pending:
   performance_historical_snapshot:
     name: 报告期绩效反馈快照
-    description: 最新已审核反馈已可查询；报告期历史快照仍需确定业务年度、审核生效时间和截止日可见版本。
+    description: 正式历史按业务期间和截止日当时审核生效的版本复现；现有最新已审核反馈仅用于版本候选。
     status: needs_definition
     version: 1
     blockers:
-    - 当前 state_ 和 create_time_ 不能证明截止日已审核；未分阶段不存在年度绩效，不以提交年份补出年度目标
+    - 须核实审核通过、生效、撤回或替换的时间与版本，以及当时有效的指标范围。当前状态、提交时间或月度字段不能证明截止日当时已生效。
+    - 未分阶段项目不存在年度阶段目标；不能以提交年份、现行主表或最近已审核反馈补出历史年度实绩。
     candidate_queries:
     - performance_latest_feedback
   indicator_completion_rate:
