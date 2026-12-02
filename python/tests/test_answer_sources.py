@@ -24,12 +24,65 @@ class AnswerSourcesTests(unittest.IsolatedAsyncioTestCase):
         self.store = self.enterContext(RunStore(':memory:'))
         self.enterContext(patch.object(server, 'RUN_STORE', self.store))
         self.enterContext(patch.object(server, 'pending_terminals', {}))
+        self.enterContext(patch.object(server, 'citation_streams', {}))
 
     async def complete(self, run_id):
         await server._handle_agent_event(run_id, {'type': 'result', 'ok': True, 'outputTokens': 7})
         await server._finish_run(run_id, server.pending_terminals.pop(run_id))
         sequence = self.store.get_run(run_id)['lastSequence']
         return self.store.events_after(run_id, sequence - 1)[0]
+
+    async def test_live_and_replayed_citations_follow_punctuation_across_deltas(self):
+        run_id = 'citation-position'
+        self.store.create_run(run_id, status='running')
+        await server._handle_agent_event(run_id, sources('knowledge', KNOWLEDGE))
+        await server._handle_agent_event(run_id, sources('web', WEB))
+        subscriber = asyncio.Queue()
+        with patch.dict(server.internal_subscribers, {run_id: {subscriber}}):
+            for chunk in ('他说：“查到公告[', '^k1][^w', '1]', '。', '”', '下一句。[^w1] ',
+                          '未知[^k9]。末尾[^k1]'):
+                await server._handle_agent_event(run_id, {'type': 'text', 'text': chunk})
+            live = ''.join(subscriber.get_nowait()['payload']['textDelta'] for _ in range(subscriber.qsize()))
+            self.assertTrue(live.startswith('他说：“查到公告。”[^k1][^w1]下一句。'))
+            terminal = await self.complete(run_id)
+        replay = ''.join(e['payload']['textDelta'] for e in self.store.events_after(run_id, event_types=('message.delta',)))
+        tail = [subscriber.get_nowait() for _ in range(subscriber.qsize())]
+        self.assertEqual(live + ''.join(e['payload']['textDelta'] for e in tail[:-1]), replay)
+        self.assertEqual(replay, '他说：“查到公告。”[^k1][^w1]下一句。[^w1] 未知[^k9]。末尾[^k1]')
+        self.assertEqual(tail[-1], terminal)
+        self.assertEqual([i['ref'] for i in terminal['payload']['retrieverResources']['items']], ['k1', 'w1'])
+
+    async def test_only_prose_citations_move_even_when_markdown_is_split_between_deltas(self):
+        run_id = 'markdown-position'
+        self.store.create_run(run_id, status='running')
+        await server._handle_agent_event(run_id, sources('knowledge', KNOWLEDGE))
+        examples = ('```text\n示例[^k1]。\n\n仍是代码[^k1]。\n```\n\n'
+                    '    缩进代码[^k1]。\n\n'
+                    '行内 `代码[^k1]。`，跨行 ``代码\n[^k1]。``，转义 \\[^k1]。\n'
+                    '内联 <code>[^k1]。</code>，显式链接 [^k1](https://example.org)。\n'
+                    '[链接](https://example.org/[^k1].html) 和 ![图[^k1]。](a.png)。\n\n'
+                    '[^k1]: https://example.org/ref\n\n')
+        body = '| 代码 | 正文 |\n| --- | --- |\n| `[^k1]。` | **结论**[^k1]；其余 |\n'
+        for char in examples + body:
+            await server._handle_agent_event(run_id, {'type': 'text', 'text': char})
+        await self.complete(run_id)
+        replay = self.store.events_after(run_id, event_types=('message.delta',))
+        self.assertEqual(''.join(e['payload']['textDelta'] for e in replay),
+                         examples + body.replace('**结论**[^k1]；', '**结论**；[^k1]'))
+
+    async def test_indented_code_in_quote_and_markdown_after_citation_keep_their_meaning(self):
+        run_id = 'quote-and-links'
+        self.store.create_run(run_id, status='running')
+        await server._handle_agent_event(run_id, sources('knowledge', KNOWLEDGE))
+        for chunk in ('>     示例[^k1]。下一行\n\n', '正文[^k1]。[', '说明](guide.md)\n\n',
+                      '[指南][^k1]。\n\n', '[^k1]: https://example.org/guide\n'):
+            await server._handle_agent_event(run_id, {'type': 'text', 'text': chunk})
+        terminal = await self.complete(run_id)
+        deltas = self.store.events_after(run_id, event_types=('message.delta',))
+        self.assertEqual(''.join(e['payload']['textDelta'] for e in deltas),
+                         '>     示例[^k1]。下一行\n\n正文。[^k1] [说明](guide.md)\n\n'
+                         '[指南][^k1]。\n\n[^k1]: https://example.org/guide\n')
+        self.assertEqual([i['ref'] for i in terminal['payload']['retrieverResources']['items']], ['k1'])
 
     async def test_completed_snapshot_uses_prose_order_and_latest_candidates_across_replay_pages(self):
         run_id = 'streamed-answer'
@@ -85,6 +138,8 @@ class AnswerSourcesTests(unittest.IsolatedAsyncioTestCase):
             await server._handle_agent_event(status, sources('knowledge', KNOWLEDGE))
             await server._handle_agent_event(status, {'type': 'text', 'text': '未完成的内容 [^k1]'})
             await server._finish_run(status, {'type': 'run.' + status, 'runId': status, 'payload': {}})
+            deltas = self.store.events_after(status, event_types=('message.delta',))
+            self.assertEqual(''.join(e['payload']['textDelta'] for e in deltas), '未完成的内容 [^k1]')
             self.assertNotIn('retrieverResources', self.store.events_after(status)[-1]['payload'])
 
     async def test_client_worker_forwards_both_candidate_types_to_live_subscriber_and_replay(self):
@@ -106,8 +161,10 @@ class AnswerSourcesTests(unittest.IsolatedAsyncioTestCase):
             await actor.close()
         events = self.store.events_after(run_id)
         self.assertEqual([subscriber.get_nowait() for _ in range(subscriber.qsize())], events)
-        self.assertEqual([event['type'] for event in events], [
-            'web.sources', 'knowledge.sources', 'message.delta', 'run.completed'])
+        self.assertEqual([event['type'] for event in events[:2]], ['web.sources', 'knowledge.sources'])
+        self.assertTrue(all(event['type'] == 'message.delta' for event in events[2:-1]))
+        self.assertEqual(''.join(event['payload']['textDelta'] for event in events[2:-1]), '两类依据 [^k1][^w1]')
+        self.assertEqual(events[-1]['type'], 'run.completed')
         self.assertEqual(events[0]['payload']['items'], [WEB])
         self.assertEqual(events[-1]['payload']['retrieverResources'], {
             'version': 1, 'items': [{**KNOWLEDGE, 'kind': 'knowledge'}, WEB]})

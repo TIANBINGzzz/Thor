@@ -979,7 +979,7 @@ class RuntimeHTTPTests(unittest.TestCase):
 
         asyncio.run(finish())
         events = read_events()
-        self.assertEqual([e['payload']['textDelta'] for e in events if e['type'] == 'message.delta'], list(chunks))
+        self.assertEqual(''.join(e['payload']['textDelta'] for e in events if e['type'] == 'message.delta'), ''.join(chunks))
         terminal = events[-1]
         self.assertEqual(terminal['type'], 'run.completed')
         self.assertEqual(terminal['payload']['retrieverResources'], {'version': 1, 'items': [pages[0], pages[3]]})

@@ -29,7 +29,7 @@ from runtime.config import load_execution_entry, runtime_mode_for, prepare_capab
 from runtime.auth import JWTError, verify_observation_jwt, verify_run_jwt, verify_session_read_jwt
 from runtime.file_download import FileDownloader, FetchedFile
 from runtime.capabilities import CAPABILITIES
-from runtime.citations import SOURCE_KINDS, answer_resources
+from runtime.citations import SOURCE_KINDS, CitationStream, answer_resources, stored_answer
 from runtime.mcp_auth import validate_capability_credentials
 from runtime.protocol import AgentRunRequest, ProtocolError, SteeringRequest
 from runtime.process import stream_agent, ClientWorkerProcess
@@ -82,6 +82,7 @@ class _WorkerCompletion:
 
 
 pending_terminals: dict[str, dict[str, Any] | _WorkerCompletion] = {}
+citation_streams: dict[str, CitationStream] = {}
 ARTIFACT_DELIVERY: ArtifactDelivery | None = None
 TOOL_DISPLAYS = ToolCallDisplays()
 internal_subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
@@ -512,6 +513,13 @@ async def _handle_agent_event(run_id: str, raw: dict[str, Any]) -> None:
         return
     if raw.get('type') in SOURCE_KINDS:
         await _publish_internal_event(run_id, _public_internal_event(run_id, raw))
+        if _output_schema(run_id) is None:
+            prefix = SOURCE_KINDS[raw['type']][0]
+            refs = {item['ref'] for item in raw['payload']['items'] if item['ref'].startswith(prefix)}
+            if refs:
+                if run_id not in citation_streams:
+                    citation_streams[run_id] = CitationStream(stored_answer(RUN_STORE, run_id))
+                citation_streams[run_id].refs.update(refs)
         return
     timing = RUN_TIMINGS.get(run_id)
     if timing:
@@ -528,6 +536,11 @@ async def _handle_agent_event(run_id: str, raw: dict[str, Any]) -> None:
     public = _public_internal_event(run_id, raw)
     if public is None:
         return
+    if public['type'] == 'message.delta' and (stream := citation_streams.get(run_id)):
+        text = stream.feed(public['payload']['textDelta'])
+        if not text:
+            return
+        public['payload']['textDelta'] = text
     if public['type'] in {'run.completed', 'run.failed'}:
         # SDK 已结束，但交付物可能仍在上传；终态在上传收敛后统一发布。
         pending_terminals[run_id] = (_WorkerCompletion(public, raw['structuredResult'])
@@ -538,6 +551,10 @@ async def _handle_agent_event(run_id: str, raw: dict[str, Any]) -> None:
 
 async def _finish_run(run_id: str, event: dict[str, Any] | _WorkerCompletion) -> None:
     """等待产物上传收尾后保存并发布 Run 终态，避免覆盖已有终态。"""
+    if stream := citation_streams.get(run_id):
+        if tail := stream.finish():
+            await _publish_internal_event(run_id, _public_internal_event(run_id, {'type': 'text', 'text': tail}))
+        citation_streams.pop(run_id, None)
     delivery = _artifact_delivery()
     if any(item['status'] in {'pending', 'uploading'} for item in delivery.list(run_id)):
         await _run_phase(run_id, {'name': 'saving_files'})
@@ -993,6 +1010,7 @@ async def _execute_internal_run_bound(
                 links=[{'traceId':trace_id(OBSERVATION.instance_id,'http:'+run_id),'spanId':OBSERVATION.span_id('http:'+run_id,'HTTP create')}])
             RUN_TIMINGS.pop(run_id, None)
         pending_terminals.pop(run_id, None)
+        citation_streams.pop(run_id, None)
         OBSERVATION_SECRETS.pop(run_id, None)
         TOOL_DISPLAYS.clear(run_id)
         if queued_run is not None:

@@ -53,7 +53,8 @@ Base URL 来自部署配置，JSON 使用 UTF-8，事件使用 SSE。runId 标�
 - 初始思考提示由 phase.model_starting 提供；run.started 的显示名为空。思考增量只进入私有观测，不生成公共 phase。工具 started/progress/finished 按实际事件即时发送，不因同名合并、不节流，显示间隙由消费端处理；工具结束不额外发送思考状态。显示名称及终态处理见 [API 参考](../python-api.html#events)。
 - `knowledge.sources` 与 `web.sources` 发送本轮新登记的候选出处，`payload.items` 每批最多 20 项。重复命中同一分块或同一网页 URL 时复用 `ref`。实时展示可消费这两类事件，保存完整回答只需消费成功终态。公共工具状态只提供 toolKey 和显示名，公共出处只提供归一化快照。思考、内部工具名、原始参数和结果、Prompt、内部路径、供应商标识及凭据不作为公开字段发送。
 - `kind:"knowledge"` 的 `kN` 快照包含库名、文档名、摘录和原文位置，见[知识库契约](knowledge-base-connections.md#引用与出处)。`kind:"web"` 的 `wN` 快照含 `ref`、`title`（可为空）、`url`（检索供应商提供的 HTTP(S) 链接）及可选 `pageAge`。`pageAge` 是供应商给出的页面时间线索。搜索综合摘要不会作为单个网页的逐字引文。
-- 成功终态总是携带 `run.completed.payload.retrieverResources = {"version":1,"items":[…]}`。Python 拼接本 Run 的 `message.delta`，按正文中 `[^kN]`、`[^wN]` 首次出现的顺序选取已登记快照，每个 `ref` 只保留最近一次公开的版本。句末角标只指向本轮出处，文末同名 Markdown 链接定义不能替换它；显式链接、代码示例和转义字符仍按 Markdown 解释。未知标记和未引用候选不入选。无引用时返回 `items:[]`，失败或取消时省略该字段。各能力的正文原样交付，文件仍通过 Artifact 事件交付。
+- 普通回答在 `message.delta` 写入和发送前，将正文中已登记的连续角标放到紧随的标点和结束引号之后，例如 `结论。[^k1][^w2]`。代码、转义和显式 Markdown 链接保留原文。消费方按序追加文本，分片可能跨越模型输出的边界。
+- 成功终态总是携带 `run.completed.payload.retrieverResources = {"version":1,"items":[…]}`。Python 拼接本 Run 的 `message.delta`，按正文中 `[^kN]`、`[^wN]` 首次出现的顺序选取已登记快照，每个 `ref` 只保留最近一次公开的版本。句末角标只指向本轮出处，文末同名 Markdown 链接定义不能替换它。未知标记和未引用候选不入选。无引用时返回 `items:[]`，失败或取消时省略该字段。文件通过 Artifact 事件交付。
 - 结构化结果不解析 Markdown 出处，成功事件的 `retrieverResources.items` 恒为空数组。Runtime 在同一事务提交验收后的结果、Run 终态、待结算的引导回执和终态事件，再通知 SSE；提交失败全部回滚。终态满 24 小时后清理 `run_events`，结果随 Run 主记录保留。SDK transcript、工作区和 Artifact 沿用各自生命周期。
 - Java 接入约定：普通回答按 Run/messageId 幂等保存正文、完整 `retrieverResources` 和成功状态；结构化回答在成功后查询并保存 `run.result`，无须解析 Schema。断线按已保存的消息进度续收，游标不能越过尚未保存的正文或终态。历史出处随消息长期保存。
 - Java 每 12 小时扫描待补收消息；用户打开历史会话时也触发该会话的补收。两种触发共用上述保存逻辑。回放过期后若仅能查到 Run 状态，不能据此补写 `items:[]`；只有实际收到的成功终态才能确认回答没有引用。
