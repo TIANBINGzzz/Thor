@@ -1,0 +1,43 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "双高建设报告业务输入",
+  "type": "object",
+  "required": ["input", "payload"],
+  "additionalProperties": false,
+  "properties": {
+    "input": {
+      "type": "object",
+      "required": ["text", "attachmentRefs"],
+      "additionalProperties": false,
+      "properties": {
+        "text": { "type": "string" },
+        "attachmentRefs": { "type": "array" }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "required": ["reportType", "scopeType"],
+      "additionalProperties": false,
+      "properties": {
+        "reportType": { "enum": ["annual", "brief"] },
+        "scopeType": { "enum": ["school", "project"] },
+        "projectId": { "type": "string", "minLength": 1, "not": { "pattern": "\\s" } },
+        "year": { "type": "integer", "minimum": 1000, "maximum": 9999 },
+        "startDate": { "type": "string", "format": "date" },
+        "endDate": { "type": "string", "format": "date" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "reportType": { "const": "annual" } } },
+          "then": { "required": ["year"], "properties": { "startDate": false, "endDate": false } },
+          "else": { "required": ["startDate", "endDate"], "properties": { "year": false } }
+        },
+        {
+          "if": { "properties": { "scopeType": { "const": "project" } } },
+          "then": { "required": ["projectId"] },
+          "else": { "properties": { "projectId": false } }
+        }
+      ]
+    }
+  }
+}
