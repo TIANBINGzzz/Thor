@@ -16,28 +16,18 @@
     },
     "payload": {
       "type": "object",
-      "required": ["reportType", "scopeType"],
+      "required": ["category", "scope"],
       "additionalProperties": false,
       "properties": {
-        "reportType": { "enum": ["annual", "brief"] },
-        "scopeType": { "enum": ["school", "project"] },
-        "projectId": { "type": "string", "minLength": 1, "not": { "pattern": "\\s" } },
-        "year": { "type": "integer", "minimum": 1000, "maximum": 9999 },
-        "startDate": { "type": "string", "format": "date" },
-        "endDate": { "type": "string", "format": "date" }
+        "category": { "enum": ["annual", "stage"] },
+        "scope": { "type": "string", "pattern": "\\S", "description": "school 表示当前学校全校，其他值为专业群或建设项目全名。" },
+        "year": { "type": "string", "pattern": "^[1-9][0-9]{3}$", "maxLength": 4 },
+        "start": { "type": "string", "format": "date" },
+        "end": { "type": "string", "format": "date" }
       },
-      "allOf": [
-        {
-          "if": { "properties": { "reportType": { "const": "annual" } } },
-          "then": { "required": ["year"], "properties": { "startDate": false, "endDate": false } },
-          "else": { "required": ["startDate", "endDate"], "properties": { "year": false } }
-        },
-        {
-          "if": { "properties": { "scopeType": { "const": "project" } } },
-          "then": { "required": ["projectId"] },
-          "else": { "properties": { "projectId": false } }
-        }
-      ]
+      "if": { "properties": { "category": { "const": "annual" } } },
+      "then": { "required": ["year"], "properties": { "start": false, "end": false } },
+      "else": { "required": ["start", "end"], "properties": { "year": false } }
     }
   }
 }
