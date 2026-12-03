@@ -34,6 +34,31 @@ class TemplateDocumentTests(unittest.TestCase):
         self.assertEqual(positions, sorted(positions))
         self.assertIn('二级标题', guide)
         self.assertIn('可按实际数据', guide)
+        for requirement in ('封面为独立一页', '显示页码 1', '表题与表头及第一行同页',
+                            '重新渲染并复查', '保留模板已有的分节与页码字段',
+                            '编制日期', '本报告数据截止'):
+            self.assertIn(requirement, guide)
+
+    def test_doublehigh_annual_template_has_a4_cover_and_numbered_body_section(self):
+        template = Document(Path(__file__).resolve().parents[1] /
+                            'capability_packs/document-writing/templates/doublehigh-annual/template.docx')
+        self.assertEqual(len(template.sections), 2)
+        cover, body = template.sections
+        self.assertAlmostEqual(cover.page_width.mm, 210, delta=1)
+        self.assertAlmostEqual(cover.page_height.mm, 297, delta=1)
+        self.assertEqual(cover.start_type, 2)  # WD_SECTION.NEW_PAGE
+        self.assertFalse(cover.header._element.xpath('.//w:p[.//w:t]'))
+        self.assertFalse(cover.footer._element.xpath('.//w:p[.//w:t]'))
+        self.assertEqual(body._sectPr.xpath('./w:pgNumType/@w:start'), ['1'])
+        self.assertTrue(any('PAGE' in code for code in body.footer._element.xpath('.//w:instrText/text()')))
+        title = next(p for p in template.paragraphs if p.text.strip())
+        self.assertEqual(title.style.name, 'Title')
+        self.assertEqual(template.styles['Title'].paragraph_format.alignment, 1)  # WD_ALIGN_PARAGRAPH.CENTER
+        self.assertEqual(template.styles['Title'].font.size.pt, 22)
+        self.assertEqual(template.styles['Heading 1'].font.size.pt, 16)
+        self.assertEqual(template.styles['Heading 2'].font.size.pt, 14)
+        self.assertEqual(template.styles['Heading 3'].font.size.pt, 12)
+        self.assertEqual(template.styles['Normal'].font.size.pt, 12)
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
