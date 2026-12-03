@@ -70,6 +70,8 @@ async def _spawn_worker_process(*, timing_enabled: bool = False) -> asyncio.subp
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        # SDK 工具结果可能超过 asyncio 的 64 KiB 默认行上限，故与当前 SDK 帧上限一致。
+        limit=RUNTIME_SETTINGS.limits.sdk_buffer_bytes,
         creationflags=creation_flags,
         **kwargs,
     )

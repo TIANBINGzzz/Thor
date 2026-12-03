@@ -3,7 +3,8 @@ import json
 import unittest
 from unittest.mock import patch
 
-from runtime.process import _spawn_worker_process, stream_agent
+from runtime.process import ClientWorkerProcess, _spawn_worker_process, stream_agent
+from runtime.runtime_settings import RUNTIME_SETTINGS
 
 
 class HangingPipe:
@@ -60,6 +61,30 @@ class FakeProcess:
 
 
 class AgentProcessTests(unittest.TestCase):
+    def test_client_worker_reads_events_larger_than_default_subprocess_pipe_limit(self):
+        async def exercise():
+            process = FakeProcess()
+            with patch("runtime.process.worker_environment", return_value={}), \
+                 patch("runtime.process.asyncio.create_subprocess_exec", return_value=process) as spawn:
+                await _spawn_worker_process()
+
+            limit = spawn.call_args.kwargs.get("limit", 64 * 1024)
+            process.stdout = asyncio.StreamReader(limit=limit)
+            process.stderr = asyncio.StreamReader(limit=limit)
+            worker = ClientWorkerProcess()
+            worker._process = process
+            worker._reader_task = asyncio.create_task(worker._read_stdout())
+            event = {"type": "tool_result", "text": "x" * (70 * 1024)}
+            process.stdout.feed_data((json.dumps(event) + "\n").encode())
+            process.stdout.feed_eof()
+
+            await asyncio.wait_for(worker._reader_task, timeout=1)
+            received = await worker.next_event()
+            self.assertEqual(received, event)
+            self.assertEqual(spawn.call_args.kwargs["limit"], RUNTIME_SETTINGS.limits.sdk_buffer_bytes)
+
+        asyncio.run(exercise())
+
     def test_query_worker_error_preserves_code_without_forwarding_message(self):
         from runtime.process import ClientWorkerError
         async def exercise():
