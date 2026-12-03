@@ -25,6 +25,22 @@ class SystemPromptPolicyTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(options.system_prompt['prompt'], context)
         self.assertNotIn('test-secret', context)
 
+    async def test_read_is_limited_to_the_directories_bound_for_this_turn(self):
+        options = build_options({'capability_ref': 'conversation', 'run_id': 'read-scope-test'})
+        policy = ClientTurnPolicy()
+        async def read(path):
+            return await policy.authorize({'tool_name': 'Read', 'tool_input': {'file_path': str(path)}}, None, {})
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            allowed = root / 'report'
+            allowed.mkdir()
+            policy.bind(options, read_roots=[allowed])
+            self.assertEqual(await read(allowed / 'page-1.png'), {})
+            for outside in (allowed / '..' / 'other' / 'page-1.png', root / 'report-other' / 'page-1.png'):
+                self.assertEqual((await read(outside))['hookSpecificOutput']['permissionDecision'], 'deny')
+            policy.bind(options)
+            self.assertEqual(await read(root / 'other' / 'page-1.png'), {})
+
     async def test_snapshot_is_passed_to_both_prompt_modes_and_blank_clients(self):
         from runtime.capabilities import capability_entry, CAPABILITIES
         for ref in ('conversation', 'campus-brain-query'):

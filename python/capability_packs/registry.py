@@ -19,6 +19,14 @@ _MANIFESTS = {}
 _LOAD_LOCK = RLock()
 
 
+def run_binding(ref):
+    """仅为有结构化业务范围的已部署能力装配请求处理器；前端不能指定模块。"""
+    if ref == 'doublehigh-report':
+        from importlib import import_module
+        return import_module('.doublehigh-report.report', __package__)
+    return None
+
+
 def _directory(ref: str) -> Path:
     """将能力引用解析到固定代码根目录，不接受调用方路径。"""
     if not isinstance(ref, str) or not ENTRY_NAME.fullmatch(ref):

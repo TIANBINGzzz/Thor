@@ -51,7 +51,7 @@ def excluded(name, guides=()):
         return True
     if path.name.lower() == "readme.md":
         return True
-    if name in guides:
+    if name in guides or name == 'python/capability_packs/doublehigh-report/writing-guide.md':
         return False
     return path.suffix.lower() in {".md", ".mdx", ".rst"} and not name.startswith(".claude/")
 

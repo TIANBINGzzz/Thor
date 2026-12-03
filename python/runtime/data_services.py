@@ -10,7 +10,7 @@ from data_access.executor import Executor
 
 
 class RunServices:
-    def __init__(self, source_keys, *, env=None, catalog=None, context_topics=None):
+    def __init__(self, source_keys, *, env=None, catalog=None, context_topics=None, executor_factory=None):
         """保存本轮可用来源与私有环境副本，初始化串行调用和上下文状态。"""
         self.env = dict(os.environ if env is None else env)
         self.catalog = catalog or Catalog()
@@ -21,6 +21,7 @@ class RunServices:
         self.context_topics = context_topics
         self._context_text = None
         self.executor = None
+        self.executor_factory = executor_factory
         self.tasks = set()
         self.lock = asyncio.Lock()
 
@@ -39,7 +40,7 @@ class RunServices:
             selected = tuple(sorted(set(template['source_roles'].values())))
             if not set(selected) <= set(self.source_keys):
                 raise DataError('SOURCE_FORBIDDEN')
-        executor = Executor(context, self.env, self.catalog, selected)
+        executor = (self.executor_factory or Executor)(context, self.env, self.catalog, selected)
         if template:
             for source in template["source_roles"].values():
                 executor.access(source)

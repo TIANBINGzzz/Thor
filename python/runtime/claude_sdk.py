@@ -14,6 +14,7 @@ import inspect
 import copy
 import hashlib
 import json
+from pathlib import Path
 import uuid
 from fnmatch import fnmatchcase
 import time
@@ -48,7 +49,7 @@ class ClientTurnPolicy:
     def __init__(self):
         self.clear()
 
-    def bind(self, options, *, output_schema=None):
+    def bind(self, options, *, output_schema=None, read_roots=None):
         self.clear()
         prompt = options.system_prompt
         self._context = (prompt.get('prompt' if prompt.get('type') == 'custom' else 'append', '')
@@ -56,6 +57,7 @@ class ClientTurnPolicy:
         self._builtins = tuple(name for name in options.tools if name in AGENT_BUILTIN_TOOLS) if isinstance(options.tools, list) else ()
         self._allowed = tuple(options.allowed_tools or ())
         self._denied = tuple(options.disallowed_tools or ())
+        self._read_roots = None if read_roots is None else tuple(Path(root).resolve() for root in read_roots)
         if output_schema is not None:
             self._validator = compile_schema(output_schema)
             self._context += ('\n\n本轮最终回答必须在单个文本块中写出符合以下 JSON Schema 的一个完整 JSON 值，'
@@ -67,6 +69,7 @@ class ClientTurnPolicy:
         self._context = ''
         self._allowed = self._denied = ()
         self._builtins = ()
+        self._read_roots = None
         self._active = False
         self._validator = None
         self.discard_candidate()
@@ -194,6 +197,14 @@ class ClientTurnPolicy:
             allowed = allowed and any(fnmatchcase(name, item) for item in self._allowed)
         else:
             allowed = allowed and name in self._builtins
+        if allowed and name == 'Read' and self._read_roots is not None:
+            arguments = input.get('tool_input')
+            raw = arguments.get('file_path') if isinstance(arguments, dict) else None
+            try:
+                path = Path(raw) if isinstance(raw, str) else None
+                allowed = bool(path and path.is_absolute() and any(path.resolve().is_relative_to(root) for root in self._read_roots))
+            except (OSError, ValueError, RuntimeError):
+                allowed = False
         if name in ('Bash', 'PowerShell') and input.get('tool_input', {}).get('run_in_background'):
             allowed = False
         if allowed and getattr(self, 'budget', None):

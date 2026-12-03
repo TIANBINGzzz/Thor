@@ -603,7 +603,8 @@ async def run_client(initial: dict[str, Any]) -> None:
                             chart_sink=lambda value: chart_delivery.record(value) if tool_scope.active else None,
                             source_sink=lambda event: emit(event) if tool_scope.active else None,
                             mcp_error_sink=lambda detail=None: mcp_errors.append(detail or {'stage': 'mcp_tool'}), tool_services=tool_services)
-                    policy.bind(options, output_schema=assets.get('capability', {}).get('outputSchema'))
+                    policy.bind(options, output_schema=assets.get('capability', {}).get('outputSchema'),
+                                read_roots=command.get('_builtin_read_roots'))
                     policy.budget = RunBudget(assets.get('runtime', {}))
                     timing.mark('bound')
                     with isolated_sdk_environment():

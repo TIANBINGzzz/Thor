@@ -17,8 +17,17 @@ def template_definition(template_key, capability_ref, entry):
     template_key = key(template_key)
     if template_key not in entry.get('templates', []):
         raise DataError('TEMPLATE_FORBIDDEN')
-    path = asset_path(Path(entry['_directory']), f'templates/{template_key}/template.json')
+    capability_directory = Path(entry['_directory'])
+    relative = f'templates/{template_key}/template.json'
+    path = asset_path(capability_directory, relative)
     template = read_json(path)
+    if 'owner' in template:
+        # 两个部署清单须同时授权复用；引用仅允许同一模板键，不追随多级别名。
+        if set(template) != {'template_key', 'owner'} or template['template_key'] != template_key:
+            raise DataError('TEMPLATE_FORBIDDEN')
+        owner = key(template['owner'])
+        path = asset_path(capability_directory.parent, f'{owner}/{relative}')
+        template = read_json(path)
     if template.get('template_key') != template_key or capability_ref not in template.get('capabilities', []):
         raise DataError('TEMPLATE_FORBIDDEN')
     roles = (template.get('data') or {}).get('source_roles')
@@ -38,7 +47,7 @@ def load_template(template_key, capability_ref, *, entry=None):
     data = template.get("data") or {}
     report = template.get("report") or {}
     try:
-        documents = read_documents(directory, [assets["writing_guide"]], asset_root=entry['_directory'])
+        documents = read_documents(directory, [assets["writing_guide"]], asset_root=directory.parent.parent)
     except RuntimeError as error:
         raise DataError('TEMPLATE_DOCUMENT_INVALID') from error
     except (KeyError, TypeError):

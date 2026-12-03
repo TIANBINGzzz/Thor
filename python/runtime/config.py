@@ -246,6 +246,12 @@ def create_run_services(payload):
         return None
     # 执行器会加载 SQLAlchemy/SQL 解析器，只在本轮确实绑定数据来源时导入。
     from runtime.data_services import RunServices
+    from capability_packs.registry import run_binding
+    binding = run_binding(payload.get('capability_ref'))
+    if binding:
+        from functools import partial
+        return RunServices(sources, context_topics=entry.get('data', {}).get('contextTopics') or [],
+                           executor_factory=partial(binding.ReportExecutor, selection=payload.get('_bound_report')))
     return RunServices(sources, context_topics=entry.get('data', {}).get('contextTopics'))
 
 
@@ -371,7 +377,8 @@ def build_options(payload: dict[str, Any], data_services=None, artifact_sink=Non
                        {'type': 'preset', 'preset': 'claude_code', 'append': effective_prompt['text'],
                         'snapshot': runtime.get('system_prompt_snapshot', True)}),
         tools=list(AGENT_BUILTIN_TOOLS),
-        disallowed_tools=['WebSearch'],
+        disallowed_tools=['WebSearch', *(name for name in AGENT_BUILTIN_TOOLS
+                                         if '_builtin_read_roots' in payload and name != 'Read')],
         allowed_tools=allowed_tools,
         skills=skills,
         permission_mode="bypassPermissions",
@@ -382,7 +389,7 @@ def build_options(payload: dict[str, Any], data_services=None, artifact_sink=Non
     )
     if turn_policy is not None:
         # query 的历史也可被 Client 恢复，首轮快照只能保存共同底座。
-        turn_policy.bind(options, output_schema=entry.get('outputSchema'))
+        turn_policy.bind(options, output_schema=entry.get('outputSchema'), read_roots=payload.get('_builtin_read_roots'))
         options.system_prompt = _shared_system_prompt(runtime)
         options.hooks = turn_policy.hooks()
     return options

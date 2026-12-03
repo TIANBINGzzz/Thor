@@ -3,7 +3,8 @@
   "name": "双高项目群年度建设与执行情况报告",
   "version": 1,
   "capabilities": [
-    "document-writing"
+    "document-writing",
+    "doublehigh-report"
   ],
   "assets": {
     "docx": {

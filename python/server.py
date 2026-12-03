@@ -794,7 +794,10 @@ def _internal_worker_payload(
         if attachment_policy.get('allowed_extensions') and Path(file.safe_name).suffix.lower() not in attachment_policy['allowed_extensions']:
             raise ValueError('attachment_type_forbidden')
     model = resolve_model(local['capability'].get('runtime', {}), DEFAULT_MODEL)
-    template_key = (run_request.payload or {}).get("templateKey")
+    from capability_packs.registry import run_binding
+    binding = run_binding(run_request.capability_ref)
+    template_key = (binding.template_key(run_request.payload) if binding
+                    else (run_request.payload or {}).get("templateKey"))
     payload: dict[str, Any] = {
         "_template_key": template_key,
         "_execution_entry": {key: local[key] for key in ("capability", "_configuration") if key in local},
@@ -833,6 +836,11 @@ def _internal_worker_payload(
         # worker/config boundary consumes it for request-scoped MCP injection;
         # it is never copied to RunStore or public events.
         payload["credentials"] = credentials
+    if binding:
+        from runtime.deployment_config import configuration_scope
+        with configuration_scope(assets['_configuration']):
+            payload['_bound_report'] = binding.bind_scope(run_request.payload, payload)
+        payload['_builtin_read_roots'] = payload['additional_directories']
     return payload
 
 
@@ -1127,6 +1135,10 @@ async def _dispatch_run(run_request: AgentRunRequest, claims, capability: str, t
                     raise RunSchemaError('/payload', 'numberPrecision')
                 validate_value(compile_schema(cap['inputSchema']),
                                {'input': run_request.input.to_dict(), 'payload': run_request.payload})
+            from capability_packs.registry import run_binding
+            input_binding = run_binding(capability)
+            if input_binding:
+                input_binding.validate_input(run_request.payload)
             run = RUN_STORE.create_run(run_id, **binding, metadata={
                 'effectiveConfiguration': configuration_summary(execution_entry), 'messageId': run_request.message_id,
                 'runtimeMode': runtime_mode, 'domainName': run_request.domain_name,

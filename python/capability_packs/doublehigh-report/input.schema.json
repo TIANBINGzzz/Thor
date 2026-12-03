@@ -20,7 +20,7 @@
       "additionalProperties": false,
       "properties": {
         "category": { "enum": ["annual", "stage"] },
-        "scope": { "type": "string", "pattern": "\\S", "description": "school 表示当前学校全校，其他值为专业群或建设项目全名。" },
+        "scope": { "type": "string", "pattern": "\\S", "not": { "pattern": "^\\s*school\\s*$" }, "description": "全校或当前学校的专业群全名。" },
         "year": { "type": "string", "pattern": "^[1-9][0-9]{3}$", "maxLength": 4 },
         "start": { "type": "string", "format": "date" },
         "end": { "type": "string", "format": "date" }

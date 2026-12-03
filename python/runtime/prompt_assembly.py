@@ -94,7 +94,7 @@ def load_prompt_assets(entry, *, template=None, catalog=None):
     for doc in entry.get('instructions', []) + read_documents(entry['_directory'], entry.get('instructionRefs', [])):
         add('instruction', entry['_directory'], owner, doc, '能力显式声明的处理指引')
     if template:
-        template_owner = owner + Path(template['_directory']).relative_to(entry['_directory']).as_posix() + '/'
+        template_owner = 'capabilities/' + Path(template['_directory']).relative_to(Path(entry['_directory']).parent).as_posix() + '/'
         for doc in template['_documents']:
             add('template', template['_directory'], template_owner, doc, '本轮选择的模板指南')
         for doc in read_documents(PROMPTS_ROOT, ['template-reference.md']):

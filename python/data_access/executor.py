@@ -159,7 +159,7 @@ class Executor:
             return '当前学校'
         return f"额外授权学校{policy['authorized_tenants'].index(tenant_id) + 1}"
 
-    def resolve_entities(self, source_key, domain, entity_type, query, parent_ref=None, parameters=None):
+    def resolve_entities(self, source_key, domain, entity_type, query, parent_ref=None, parameters=None, *, exact=False):
         """在授权范围内解析业务对象，返回候选项及本轮引用。"""
         _, policy, connection = self.access(source_key)
         domain_policy(policy, domain)
@@ -187,11 +187,14 @@ class Executor:
                     spec = self.catalog.spec(source_key, domain, definition["query_id"])
                     if "name_pattern" in spec["parameters"]:
                         params["name_pattern"] = f"%{query}%" if query else None
+                    params = self.query_parameters(source_key, domain, spec, params, project, db, tenant, entity_lookup=True)
                     rows, complete = self._fixed_rows(source_key, domain, spec, params, project, {}, db, set(), tenant)
                     if not complete:
                         raise DataError("RESULT_INCOMPLETE")
                     for row in rows:
                         name = row.get(definition["name_field"])
+                        if exact and (not isinstance(name, str) or name.strip() != query):
+                            continue
                         if query and query.casefold() not in str(name).casefold():
                             continue
                         if len(candidates) >= 100:
@@ -208,6 +211,10 @@ class Executor:
                         candidates.append(item)
         return {"candidates": candidates, "status": "no_data" if not candidates else
                 "ambiguous" if len(candidates) > 1 else "resolved"}
+
+    def query_parameters(self, source_key, domain, spec, parameters, project, db, tenant_id, *, entity_lookup=False):
+        """能力可在同一只读快照绑定业务参数；查询证据保留实际使用的参数。"""
+        return parameters
 
     def _fixed_rows(self, source_key, domain, spec, parameters, project, entity_refs, db, stack, tenant_id):
         """注入可信身份与对象，校验依赖和 SQL 后执行固定查询。"""
@@ -294,6 +301,7 @@ class Executor:
         scope = self.scope(source_key, domain, scope_ref)
         spec = self.catalog.spec(source_key, domain, query_id)
         with (nullcontext(db) if db is not None else self.connections.snapshot(connection)) as active:
+            parameters = self.query_parameters(source_key, domain, spec, parameters, scope["project_id"], active, scope['tenant_id'])
             rows, complete = self._fixed_rows(source_key, domain, spec, parameters,
                                               scope["project_id"], entity_refs or {}, active, set(), scope['tenant_id'])
         metadata = {"source_key": source_key, "domain": domain, "query_id": query_id,
