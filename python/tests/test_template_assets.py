@@ -19,6 +19,13 @@ from runtime.template_assets import load_template, stage_template
 
 
 class TemplateDocumentTests(unittest.TestCase):
+    def test_doublehigh_annual_guide_keeps_collection_time_off_the_report_cover(self):
+        guide = (Path(__file__).resolve().parents[1] /
+                 'capability_packs/document-writing/templates/doublehigh-annual/writing-guide.md').read_text(encoding='utf-8')
+        self.assertIn('不设置独立的“取数日期”栏目', guide)
+        self.assertIn('报告期间以外的当前值', guide)
+        self.assertNotIn('成稿填写这三项', guide)
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
