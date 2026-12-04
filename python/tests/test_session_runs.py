@@ -11,6 +11,7 @@ from fastapi.testclient import TestClient
 
 import server
 from runtime.auth import encode_hs256_jwt
+from runtime.run_schema import upgrade_run_database
 from runtime.run_store import RunStore
 
 
@@ -120,6 +121,7 @@ class SessionRunTests(unittest.TestCase):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)/'runs.sqlite3'
+            upgrade_run_database(path)
             with RunStore(path) as store:
                 for run_id in ('a', 'b', 'c'):
                     with patch('runtime.run_store._now_ms', return_value=100):
@@ -136,6 +138,7 @@ class SessionRunTests(unittest.TestCase):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'runs.sqlite3'
+            upgrade_run_database(path)
             with RunStore(path) as store:
                 for run, tenant, user, session, ref in (
                     ('first', 't', 'u', 's', 'sdk-first'),
@@ -158,6 +161,7 @@ class SessionRunTests(unittest.TestCase):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'runs.sqlite3'
+            upgrade_run_database(path)
             with RunStore(path) as store:
                 for run, tenant, user, session in (
                     ('first', 't', 'u', 's'), ('second', 't', 'u', 's'),
@@ -213,6 +217,7 @@ class SessionRunTests(unittest.TestCase):
         from pathlib import Path
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'runs.sqlite3'
+            upgrade_run_database(path)
             with RunStore(path) as store:
                 store.create_run('legacy-run', tenant_id='t', user_id='u', business_session_id='s',
                                  runtime_session_ref='sdk-session')
@@ -220,7 +225,9 @@ class SessionRunTests(unittest.TestCase):
             with closing(sqlite3.connect(path)) as connection:
                 connection.execute('ALTER TABLE runs ADD COLUMN turn_id TEXT')
                 connection.execute("UPDATE runs SET turn_id = 'legacy-turn' WHERE run_id = 'legacy-run'")
+                connection.execute('PRAGMA user_version = 0')
                 connection.commit()
+            upgrade_run_database(path)
             with RunStore(path) as store:
                 legacy = store.get_run('legacy-run')
                 retried = store.create_run('legacy-run', tenant_id='t', user_id='u', business_session_id='s')

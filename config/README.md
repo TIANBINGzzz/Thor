@@ -15,7 +15,7 @@ MySQL 是可编辑配置的唯一来源。启动 YAML 只保存配置库引导�
 | `runtime_mcp_server` | HTTP 地址、静态 Header、业务 Token 注入规则、连接参数 | 下一 Run |
 | 三张 `runtime_capability_*` 关联表 | Skill 顺序/必载、数据源必需性、MCP 及工具白名单 | 下一 Run |
 | `runtime_knowledge_connection` | WeKnora 等供应商连接、租户范围和加密只读凭据 | 下一 Run |
-| `runtime_knowledge_purpose`、`runtime_knowledge_library`、`runtime_capability_knowledge` | 用途、供应商库目录及能力到用途的绑定 | 下一 Run |
+| `runtime_knowledge_purpose`、`runtime_knowledge_library` | 用途、供应商库目录；能力在 `config.knowledgePurposes` 中引用用途 | 下一 Run |
 | `runtime_setting` 的 `runtime` 行 | 公共超时、限额、SSE 心跳、Run 队列、Worker 池及观测 | 图像、联网搜索等执行阶段超时下一 Run；进程默认参数、队列、Worker 池、观测、SSE 心跳及 HTTP 请求上限重启 |
 | `runtime_setting` 的 `files`、`images` 行 | 文件服务上传与下载分别限额；生图服务启停、地址、模型和密钥 | 下一 Run |
 | `runtime_setting` 的 `security` 行 | JWT 签发方、受众及各独立密钥 | 管理鉴权下一管理请求；执行、会话读取与观测鉴权重启 |
@@ -24,7 +24,7 @@ MySQL 是可编辑配置的唯一来源。启动 YAML 只保存配置库引导�
 
 从 [application.example.yml](application.example.yml) 或 [application.production.yml](application.production.yml) 准备完整私有启动文件；三个启动文件字段及类型一致。真实文件与加密根密钥不提交、不进镜像。配置库自身的连接凭据不能存入待连接的库，根密钥也不与密文同库。API Key、数据库密码、静态 MCP Header 和 setting 秘密字段加密存入 MySQL，管理读取不返回原值，PUT/PATCH 中 null 表示保留，省略字段的 PATCH 不修改原值。
 
-配置管理 API、表关系和预算语义见 [配置中心契约](../doc/specs/runtime-config-center.md)。表定义以 [config_store.py](../python/runtime/config_store.py) 为准；运行进程不自动建表。新环境通过该 metadata 建表并写入完整配置；旧库升级需排空后校验转换数据，与 Runtime 一起切换。模板文件、工具实现和数据库知识随可信代码交付，启用哪些模板由能力的 `config.templates` 决定。
+配置管理 API、表关系和预算语义见 [配置中心契约](../doc/specs/runtime-config-center.md)。当前表定义在 [config_store.py](../python/runtime/config_store.py)。结构或已有 JSON 数据契约变化时在 [Alembic 版本目录](../python/config_migrations/versions/)新增有序 revision；历史 revision 保持固定。首装、版本校验、停机升级和恢复见[部署操作](../deploy/README.md#首装升级与恢复)。模板、工具和数据库知识随可信代码交付，启用的模板由能力的 `config.templates` 决定。
 
 数据库 `tenant_ids` 默认只允许 `self`，每轮从 Java 已认证后透传的业务 Token 解析；额外测试范围遵循 [REQ-001](../doc/specs/engineering-requirements.md#req-001业务-token-透传与按-mcp-注入)。发现连接不授予能力或数据权限，TLS 显式配置，不自动降级。业务数据库 CA/SQLite 相对路径以 config 目录为基准，配置库 CA 同样按 config 目录解析。
 
@@ -38,4 +38,4 @@ Worker 仅接收当轮模型、预算、所需数据库和 MCP 配置，不接�
 
 `settings/runtime` 的 `value.timeouts.client-queue-ms` 设置为 `180000`，适用于 Client 和 Query；`value.limits.pending-runs` 设置为 `32`，限制单实例同时待分派的 Run（含准备附件）。同会话等待与资源等待使用同一累计预算，附件准备另计。
 
-`value.worker-pool` 保留 `max-idle`（空白 Client 库存）及 `max-starting`（Client、Query 和预热同时启动的进程数）。`min-available-memory-mib` 至少为 `1024`，启动前按宿主机可用内存与容器内存余量的较小值判断。上线时先排空旧实例，与新版 Runtime 一起更新 `settings/runtime`：补齐上述队列字段和预算，删除 `worker-pool.max-live`。回滚也须恢复原配置结构；新旧版本的严格校验不接受对方的字段。
+`value.worker-pool` 保留 `max-idle`（空白 Client 库存）及 `max-starting`（Client、Query 和预热同时启动的进程数）。`min-available-memory-mib` 至少为 `1024`，启动前按宿主机可用内存与容器内存余量的较小值判断。无版本旧库若仍含 `worker-pool.max-live`，须先转到受支持的基线并通过校验。

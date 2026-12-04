@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any
 
 from runtime.event_display import with_display_name
+from runtime.run_schema import open_run_connection
 from runtime.run_schemas import RUN_SCHEMA_FIELDS
 
 
@@ -97,96 +98,11 @@ class RunStore:
     """SQLite-backed Run metadata and ordered event storage."""
 
     def __init__(self, path: str | Path = ".scribe-runs/runs.sqlite3") -> None:
-        """打开 SQLite 存储并初始化表、索引和必要字段，支持内存数据库。"""
+        """打开已升级的持久库，内存模式在本连接初始化。"""
         self.path = str(path)
-        self._memory = self.path == ":memory:"
-        if not self._memory:
-            Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self._connection = sqlite3.connect(self.path, check_same_thread=False, timeout=10)
-        self._connection.row_factory = sqlite3.Row
         self._lock = threading.RLock()
-        with self._lock:
-            self._connection.execute("PRAGMA foreign_keys=ON")
-            self._connection.execute("PRAGMA journal_mode=WAL")
-            self._connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS runs (
-                    run_id TEXT PRIMARY KEY,
-                    status TEXT NOT NULL,
-                    tenant_id TEXT,
-                    user_id TEXT,
-                    business_session_id TEXT,
-                    capability_ref TEXT,
-                    runtime_session_ref TEXT,
-                    request_hash TEXT,
-                    last_sequence INTEGER NOT NULL DEFAULT 0,
-                    error TEXT,
-                    metadata_json TEXT NOT NULL,
-                    created_at INTEGER NOT NULL,
-                    updated_at INTEGER NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS run_events (
-                    run_id TEXT NOT NULL,
-                    sequence INTEGER NOT NULL,
-                    event_id TEXT NOT NULL,
-                    occurred_at INTEGER NOT NULL,
-                    event_json TEXT NOT NULL,
-                    PRIMARY KEY (run_id, sequence),
-                    UNIQUE (run_id, event_id),
-                    FOREIGN KEY (run_id) REFERENCES runs(run_id) ON DELETE CASCADE
-                );
-                CREATE INDEX IF NOT EXISTS idx_run_events_after
-                    ON run_events(run_id, sequence);
-                CREATE INDEX IF NOT EXISTS idx_runs_retention
-                    ON runs(status, updated_at);
-                CREATE TABLE IF NOT EXISTS run_results (
-                    run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE CASCADE,
-                    result_json TEXT NOT NULL
-                );
-                -- 旧版另存了分块映射，公开出处已保存在 run_events。
-                DROP TABLE IF EXISTS run_knowledge_sources;
-                CREATE TABLE IF NOT EXISTS artifacts (
-                    artifact_id TEXT PRIMARY KEY,
-                    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
-                    status TEXT NOT NULL,
-                    record_json TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_artifacts_run ON artifacts(run_id);
-                CREATE TABLE IF NOT EXISTS run_steering (
-                    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
-                    message_id TEXT NOT NULL,
-                    request_hash TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    code TEXT,
-                    PRIMARY KEY (run_id, message_id)
-                );
-                CREATE INDEX IF NOT EXISTS idx_run_steering_status ON run_steering(status);
-                CREATE INDEX IF NOT EXISTS idx_runs_session_created
-                    ON runs(tenant_id, user_id, business_session_id, created_at DESC, run_id DESC);
-                CREATE TABLE IF NOT EXISTS session_workspaces (
-                    tenant_id TEXT NOT NULL,
-                    user_id TEXT NOT NULL,
-                    session_kind TEXT NOT NULL CHECK (session_kind IN ('session', 'run')),
-                    session_id TEXT NOT NULL,
-                    workspace_id TEXT NOT NULL UNIQUE,
-                    created_at INTEGER NOT NULL,
-                    PRIMARY KEY (tenant_id, user_id, session_kind, session_id)
-                );
-                """
-            )
-            columns = {
-                row["name"]
-                for row in self._connection.execute("PRAGMA table_info(runs)").fetchall()
-            }
-            if "runtime_session_ref" not in columns:
-                self._connection.execute("ALTER TABLE runs ADD COLUMN runtime_session_ref TEXT")
-            if "request_hash" not in columns:
-                self._connection.execute("ALTER TABLE runs ADD COLUMN request_hash TEXT")
-            if "last_sequence" not in columns:
-                self._connection.execute("ALTER TABLE runs ADD COLUMN last_sequence INTEGER NOT NULL DEFAULT 0")
-            if "turn_id" in columns:
-                self._connection.execute("ALTER TABLE runs DROP COLUMN turn_id")
-            self._connection.commit()
+        self._connection = open_run_connection(path)
+        self._connection.row_factory = sqlite3.Row
 
     def artifact(self, artifact_id: str) -> dict[str, Any] | None:
         """按产物标识读取内部记录，不存在时返回 None；授权由调用方负责。"""

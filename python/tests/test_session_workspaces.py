@@ -17,6 +17,7 @@ import httpx
 
 import server
 from runtime.auth import encode_hs256_jwt
+from runtime.run_schema import upgrade_run_database
 from runtime.run_store import RunStore
 from runtime.session_actor import SessionManager
 from tests.test_session_actor import FakeClientWorker, complete_script
@@ -26,6 +27,7 @@ class WorkspaceBindingTests(unittest.TestCase):
     def test_binding_is_immutable_persistent_and_scoped_by_all_identity_parts(self):
         with tempfile.TemporaryDirectory() as folder:
             db = Path(folder) / 'runs.sqlite3'
+            upgrade_run_database(db)
             with RunStore(db) as store:
                 first = store.get_or_create_workspace('t', 'u', 'session', 's')
                 self.assertRegex(first, r'^[0-9a-f]{32}$')
@@ -43,8 +45,7 @@ class WorkspaceBindingTests(unittest.TestCase):
     def test_concurrent_first_claims_across_connections_return_one_workspace(self):
         with tempfile.TemporaryDirectory() as folder:
             db = Path(folder) / 'runs.sqlite3'
-            with RunStore(db):
-                pass
+            upgrade_run_database(db)
 
             def claim(_):
                 with RunStore(db) as store:
@@ -92,6 +93,7 @@ class WorkspaceRuntimeTests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
             key = json.dumps(['t', 'u', 'session', 'same'])
+            upgrade_run_database(root / 'runs.sqlite3')
             with RunStore(root / 'runs.sqlite3') as store, patch.multiple(
                     server, RUN_STORE=store, CLIENT_SESSION_ROOT=root / 'sessions'):
                 workspace = server._client_session_directory(key)
@@ -138,6 +140,7 @@ class WorkspaceRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_http_capability_switch_token_refresh_and_restart_keep_workspace_and_history(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)
+            upgrade_run_database(root / 'runs.sqlite3')
             store = RunStore(root / 'runs.sqlite3')
             workers = []
 

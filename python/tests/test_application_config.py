@@ -47,9 +47,13 @@ class ApplicationConfigurationTests(unittest.TestCase):
             with patch.dict(os.environ, {'LOCALAPPDATA': str(root), 'CCSDK_NACOS_URL': 'http://process.test',
                                          'HTTP_PROXY': 'http://old-proxy.test', 'ALL_PROXY': 'http://old-proxy.test'}, clear=True), \
                     patch('runtime.bootstrap.initialize_deployment', return_value={}) as initialize, \
-                    patch('runtime.bootstrap.configure_store') as configure:
+                    patch('runtime.bootstrap.configure_store') as configure, \
+                    patch('runtime.bootstrap.check_config_database') as mysql_version, \
+                    patch('runtime.bootstrap.check_run_database') as sqlite_version:
                 bootstrap.initialize_runtime(config_path=path)
                 self.assertEqual(configure.call_args.args[0], document['config-database'])
+                mysql_version.assert_called_once_with(configure.return_value.engine)
+                sqlite_version.assert_called_once_with(document['server']['run-db'])
                 initialize.assert_called_once_with()
                 self.assertNotIn('HTTP_PROXY', os.environ)
                 self.assertNotIn('ALL_PROXY', os.environ)

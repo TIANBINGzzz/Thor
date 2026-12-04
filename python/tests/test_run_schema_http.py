@@ -20,6 +20,7 @@ from runtime.artifact_delivery import ArtifactDelivery
 from runtime.config import load_execution_entry
 from runtime.observability import Observer
 from runtime.run_queue import RunQueue
+from runtime.run_schema import upgrade_run_database
 from runtime.run_store import RunStore
 from runtime.session_actor import SessionManager
 from tests.deployment_fixtures import file_settings
@@ -31,6 +32,7 @@ class RunSchemaHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.database = root / 'runs.db'
+        upgrade_run_database(self.database)
         self.store = self.enterContext(RunStore(self.database))
         self.observer = Observer(root / 'observation.db', enabled=True)
         self.addCleanup(self.observer.close)

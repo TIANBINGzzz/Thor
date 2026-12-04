@@ -11,7 +11,7 @@
 
 ## 本地开发
 
-安装 requirements.txt，从 config/application.example.yml 准备完整 config/application.yml；在 MySQL 中维护客户配置、能力和 Skill。本机文件已保留真实值，不提交、不进镜像。只加载 YAML，不加载 env 或 .local 覆盖。python python/server.py 或 npm start 启动，监听地址/端口取 application.server。
+安装 requirements.txt，从 config/application.example.yml 准备完整 config/application.yml。先按[首装、升级与恢复](#首装升级与恢复)初始化两库，再用 python python/server.py 或 npm start 启动；监听地址、端口取 application.server。私有文件留在本机，只加载启动 YAML。
 
 回归使用 `npm test`；部署配置回归用 `python -m unittest discover -s deploy -p "test_*.py"`。需要审阅数据库正文的本地副本时，运行 `python python/export_capability_snapshot.py <capabilityRef>`；它只读当前配置库并写入能力包，Runtime 不读取该快照。真实 API/模型验证用 `deploy/smoke.py`，必须传本次获准的 `--tenant` 和 `--domain-name`；单元测试不能代替真实模型、Java 授权和成稿验收。
 
@@ -44,6 +44,22 @@ Flow 模板的 Codeup 服务连接、代码源、分支及主机组 ID 由实际
 
 本机 YYAPI 试用使用独立的 [LiteLLM Compose](litellm/compose.yaml)，将 Anthropic Messages 转发为 OpenAI Responses。容器启动时将证书、私钥和两把模型凭据通过标准输入写到容器临时内存目录，Runtime 使用可信的 HTTPS 地址；该服务不随 Runtime 发布。
 
+## 首装、升级与恢复
+
+1. DBA 创建空 MySQL 库和两个账号。启动 YAML 使用 Runtime 账号，对配置资源表授予 SELECT/INSERT/UPDATE/DELETE，对 `runtime_schema_version` 只需 SELECT。独立维护账号有本产品表的读写、建表、改表、索引、引用和删除权限，可导出和恢复这些表。在共享库使用表级授权；配置库之外的业务数据由原系统管理。
+2. 运维在受保护的文件中放置维护输入，设置 `CCSDK_MAINTENANCE_FILE` 指向该文件。示例如下，替换所有占位值；三个 JWT 密钥分别与对应调用方约定。仅首装需要 `initial`。它建立普通文本会话，模型密钥及 JWT 密钥按现有规则加密入库，之后可删除文件的 `initial` 部分。维护输入通过标准输入只交给一次性容器。
+
+   ```json
+   {"username":"<升级账号>","password":"<升级密码>",
+    "initial":{"model":{"name":"<模型名>","baseUrl":"<HTTPS 模型地址>","apiKey":"<供应商密钥>"},
+               "security":{"runtimeJwtSecret":"<执行密钥>","observationJwtSecret":"<观测密钥>","configurationJwtSecret":"<管理密钥>"}}}
+   ```
+
+3. 停止新 Run 和管理写入，等待在途 Run 完成。保留旧镜像及对应的私有启动 YAML、CA、根密钥；秘密单独保管。执行 `sh deploy/deploy.sh upgrade "$backup_dir"`，指定一个新的私有备份目录。脚本停止服务，备份本产品 MySQL 表和整个数据卷，执行升级，用 Runtime 账号执行 `--check`，再启动并等候健康检查。业务冒烟通过后开放流量。
+4. 维护窗口内失败时，使用同一新制品执行 `sh deploy/deploy.sh restore "$backup_dir"`。该命令用备份覆盖本产品数据及数据卷，恢复备份时的镜像；若私有 YAML 也变了，另设 `CCSDK_ROLLBACK_APPLICATION_FILE` 指向原文件。首装前没有服务时恢复后保持停机。开放流量后再恢复会丢失备份以来的新写入。单独备份用 `sh deploy/deploy.sh backup "$backup_dir"`，完成后恢复原运行状态。
+
+普通 `deploy.sh` 与镜像 `--check` 只校验当前版本。无版本 MySQL 只接管完整匹配的当前基线；未知结构须先核对，不能直接标版本。SQLite 对已知旧版逐步转换。本机非容器首装可在仓库根目录用 `python deploy/entrypoint.py upgrade` 并从标准输入传同一维护 JSON，实际改库前按本机存储方式备份。Compose 相对路径基准同上。
+
 ## 独立观测接入
 
 MySQL `settings/runtime` 的 `value.observability.enabled` 控制采集，重启生效。采集平台与 Runtime 使用相同 observationJwtSecret，该密钥与执行及管理密钥分离。Hawkeye 接入源填写 Runtime 根地址，实例标识及游标由平台发现和维护；替换待采库后重新登记。
@@ -54,7 +70,7 @@ MySQL `settings/runtime` 的 `value.observability.enabled` 控制采集，重启
 
 `build.sh` 运行镜像测试并导出校验和；部署校验 SHA-256 后 docker load，以 Compose `--pull never` 启动。CCSDK_SMOKE_TEST=1 且显式设置 CCSDK_SMOKE_TENANT 增加健康、未认证拒绝、签名 Run、真实模型和 SSE 检查；关闭时不能宣称真实链路通过。
 
-发布前由调用方停止新 Run 并等待活动任务结束；没有自动排空或无损滚动更新。保留历史制品和数据备份，以上一制品重新部署回滚，并核对配置/数据兼容性；模型失败不自动回滚。历史测试及仍未验收的范围见 [验收记录](../doc/verification/acceptance.md)。
+数据库版本变更按[维护窗口](#首装升级与恢复)回滚。历史测试及仍未验收的范围见 [验收记录](../doc/verification/acceptance.md)。
 
 ## 回归题目与验收
 

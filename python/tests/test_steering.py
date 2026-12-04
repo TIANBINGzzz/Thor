@@ -12,6 +12,7 @@ from unittest.mock import patch
 from runtime.auth import JWTError, encode_hs256_jwt, verify_run_jwt
 from runtime.claude_sdk import ClaudeSDKClient, SDKMessage
 from runtime.protocol import ProtocolError, SteeringRequest
+from runtime.run_schema import upgrade_run_database
 from runtime.run_store import RunStore
 
 
@@ -101,6 +102,7 @@ class SteeringStoreTests(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as directory:
             path = directory + '/runs.sqlite3'
+            upgrade_run_database(path)
             first = RunStore(path)
             first.create_run('run-restart', status='running', tenant_id='tenant-1', user_id='user-1',
                              business_session_id='session-1', capability_ref='conversation',

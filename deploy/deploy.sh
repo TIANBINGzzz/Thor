@@ -42,13 +42,80 @@ fi
 : "${CCSDK_IMAGE:?Set the imported image or CCSDK_RELEASE_DIRECTORY}"
 docker image inspect "$CCSDK_IMAGE" >/dev/null
 
+compose() { docker compose -f compose.yaml "$@"; }
+storage() {
+    [ -z "$(docker ps -q --filter "volume=$data_volume")" ] || {
+        echo 'The data volume is still in use by a running container.' >&2; return 1;
+    }
+    compose run --rm -T --no-deps --pull never --user 0:0 \
+        --cap-add DAC_OVERRIDE --cap-add CHOWN --cap-add FOWNER \
+        --volume "$backup_directory:/maintenance-backup" runtime "$1" /maintenance-backup \
+        --volume-name "$data_volume" < "$maintenance_file"
+}
+
+if [ "$#" -gt 0 ]; then
+    case "$1" in
+        upgrade|backup|restore) action=$1 ;;
+        *) echo 'Usage: deploy.sh [upgrade|backup|restore BACKUP_DIRECTORY]' >&2; exit 2 ;;
+    esac
+    [ "$#" -eq 2 ] || { echo 'Specify a backup directory.' >&2; exit 2; }
+    maintenance_file=${CCSDK_MAINTENANCE_FILE:?Set the private maintenance credentials file}
+    [ -r "$maintenance_file" ] || { echo 'Maintenance file unreadable.' >&2; exit 1; }
+    data_volume=${CCSDK_DATA_VOLUME:-ccagentsdk-runtime-data}
+    previous_container=$(compose ps -aq runtime)
+    if [ -n "$previous_container" ]; then
+        previous_volume=$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/app/.scribe-runs"}}{{.Name}}{{end}}{{end}}' "$previous_container")
+        [ "$previous_volume" = "$data_volume" ] || { echo 'Existing Runtime uses a different data volume.' >&2; exit 1; }
+    fi
+    if [ "$action" != restore ]; then mkdir -p "$2"; fi
+    backup_directory=$(cd "$2" && pwd -P)
+    previous_image_file="$backup_directory/previous-image"
+    if [ "$action" = restore ]; then
+        [ -f "$previous_image_file" ] && [ -d "$backup_directory/storage" ] || {
+            echo 'No completed deployment backup.' >&2; exit 1;
+        }
+        previous_image=$(cat "$previous_image_file")
+        if [ -n "$previous_image" ]; then docker image inspect "$previous_image" >/dev/null; fi
+        if [ -n "${CCSDK_ROLLBACK_APPLICATION_FILE:-}" ]; then
+            [ -r "$CCSDK_ROLLBACK_APPLICATION_FILE" ] || { echo 'Rollback application file unreadable.' >&2; exit 1; }
+        fi
+        compose stop runtime
+        storage restore
+        if [ -z "$previous_image" ]; then echo 'Restored the pre-installation state.'; exit 0; fi
+        export CCSDK_IMAGE="$previous_image"
+        export CCSDK_APPLICATION_FILE="${CCSDK_ROLLBACK_APPLICATION_FILE:-$CCSDK_APPLICATION_FILE}"
+    else
+        [ ! -e "$previous_image_file" ] && [ ! -e "$backup_directory/storage" ] || {
+            echo 'Choose a new backup directory.' >&2; exit 1;
+        }
+        previous_image=
+        was_running=false
+        if [ -n "$previous_container" ]; then
+            previous_image=$(docker inspect --format '{{.Image}}' "$previous_container")
+            was_running=$(docker inspect --format '{{.State.Running}}' "$previous_container")
+        fi
+        compose stop runtime
+        if ! storage backup; then
+            if [ "$was_running" = true ]; then compose start runtime; fi
+            exit 1
+        fi
+        printf '%s\n' "$previous_image" > "$previous_image_file"
+        if [ "$action" = backup ]; then
+            if [ "$was_running" = true ]; then compose start runtime; fi
+            exit 0
+        fi
+        echo "Backup complete: $backup_directory. To recover, run deploy.sh restore with that directory."
+        compose run --rm -T --no-deps --pull never runtime upgrade < "$maintenance_file"
+    fi
+fi
+
 set -- -f compose.yaml
 docker compose "$@" config --quiet
 docker compose "$@" run --rm --no-deps --pull never runtime --check
 docker compose "$@" up -d --force-recreate --wait --wait-timeout 120 --pull never runtime
 container_id=$(docker compose "$@" ps -q runtime)
 [ -n "$container_id" ] || { echo 'Runtime container was not created.' >&2; exit 1; }
-init_enabled=$(docker inspect --format '{{if .Config.Init}}true{{else}}false{{end}}' "$container_id")
+init_enabled=$(docker inspect --format '{{if .HostConfig.Init}}true{{else}}false{{end}}' "$container_id")
 pids_limit=$(docker inspect --format '{{.HostConfig.PidsLimit}}' "$container_id")
 memory_limit=$(docker inspect --format '{{.HostConfig.Memory}}' "$container_id")
 [ "$init_enabled" = true ] || { echo 'Runtime container must use an init process.' >&2; exit 1; }

@@ -1,0 +1,194 @@
+"""维护窗口内成对保存/恢复自有 MySQL 表和 .scribe-runs。调用方须持部署锁并停止卷的写入者。"""
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import tempfile
+
+from runtime.config_schema import backup_table_names
+
+
+OWNED_TABLES = backup_table_names()
+PAYLOADS = ('database.sql', 'volume.tar')
+
+
+def _mounts():
+    # mountinfo 同时识别 bind mount 和命名卷，根路径可揭示从另一入口重复挂载的同一目录。
+    def path(field):
+        return Path(os.fsdecode(re.sub(rb'\\([0-7]{3})', lambda m: bytes([int(m[1], 8)]), field)))
+
+    mounts = {}
+    for line in Path('/proc/self/mountinfo').read_bytes().splitlines():
+        fields = line.split()
+        mounts[path(fields[4])] = (fields[2], path(fields[3]))
+    return mounts
+
+
+def _locations(volume_dir, backup_dir, volume_name):
+    volume, backup = Path(volume_dir), Path(backup_dir)
+    if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', volume_name or ''):
+        raise ValueError('storage_volume_name_invalid')
+    for directory in (volume, backup):
+        if directory != directory.resolve(strict=True) or not directory.is_dir() or directory == directory.parent:
+            raise ValueError('storage_directory_invalid')
+    mounts = _mounts()
+    if (volume.name != '.scribe-runs' or volume not in mounts
+            or any(volume in mount.parents for mount in mounts)):
+        raise ValueError('storage_volume_mount_invalid')
+    backup_mount = next(p for p in (backup, *backup.parents) if p in mounts)
+    dev, source = mounts[volume]
+    other_dev, other_root = mounts[backup_mount]
+    other = other_root / backup.relative_to(backup_mount)
+    if (backup.is_relative_to(volume) or volume.is_relative_to(backup)
+            or dev == other_dev and (source.is_relative_to(other) or other.is_relative_to(source))):
+        raise ValueError('storage_backup_overlaps_volume')
+    return volume, backup / 'storage'
+
+
+@contextmanager
+def _client_file(config):
+    # 第一个客户端选项指定独占的 0600 文件；密码及 CA 路径均不出现在命令行、快照或日志。
+    settings = {'protocol': 'tcp', 'host': config['host'], 'port': config['port'],
+                'user': config['username'], 'password': config['password'],
+                'default-character-set': 'utf8mb4'}
+    if config['tls-ca']:
+        ca = Path(__file__).resolve().parents[1] / 'config' / config['tls-ca']
+        settings.update({'ssl-ca': str(ca), 'ssl-verify-server-cert': 1})
+    else:
+        settings['ssl'] = 0
+    with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.NamedTemporaryFile(dir=tmp, mode='w', encoding='utf-8', delete=False) as stream:
+            stream.write('[client]\n')
+            for key, value in settings.items():
+                value = str(value)
+                if any(c in value for c in '\r\n\0'):
+                    raise ValueError('storage_database_option_invalid')
+                escaped = value.replace('\\', '\\\\').replace('"', '\\"')
+                stream.write(f'{key}="{escaped}"\n')
+            # dump 客户端不支持 connect-timeout；公共分组只能放两个工具都接受的参数。
+            stream.write(f'[mariadb-client]\nconnect-timeout={int(config["timeout-seconds"])}\n')
+        yield '--defaults-file=' + stream.name
+
+
+def _run(args, *, stdin=None, stdout=subprocess.DEVNULL):
+    # SQL 错误会包含值，tar 错误会包含客户文件名。只对外返回失败步骤；拒绝 tar 静默遗漏 socket 等文件。
+    tar = args[0] == 'tar'
+    result = subprocess.run(args, stdin=stdin, stdout=stdout, stderr=subprocess.PIPE if tar else subprocess.DEVNULL)
+    if result.returncode or (tar and result.stderr):
+        raise RuntimeError(f'storage_{args[0]}_failed')
+    return result.stdout
+
+
+def _client(option, database):
+    return ['mariadb', option, '--batch', '--skip-column-names', '--binary-mode',
+            '--local-infile=0', '--database=' + database]
+
+
+def _tables(client):
+    names = ','.join(f"'{name}'" for name in sorted(OWNED_TABLES))
+    query = ('SELECT TABLE_NAME, TABLE_TYPE FROM information_schema.TABLES '
+             f'WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN ({names})')
+    output = _run([*client, '--execute', query], stdout=subprocess.PIPE)
+    tables = set()
+    for line in output.decode('utf-8').splitlines():
+        name, kind = line.split('\t')
+        if name not in OWNED_TABLES or kind != 'BASE TABLE':
+            raise ValueError('storage_table_type_or_name_unexpected')
+        tables.add(name)
+    return tables
+
+
+def _target(config, volume_name):
+    fields = [config['host'].lower(), config['port'], config['database'], volume_name]
+    return hashlib.sha256(json.dumps(fields, ensure_ascii=True).encode()).hexdigest()
+
+
+def _checksum(directory, tables):
+    # 表清单决定恢复时删除的对象，也须纳入校验。
+    digest = hashlib.sha256(json.dumps(tables).encode())
+    for name in PAYLOADS:
+        path = directory / name
+        if path.is_symlink() or not path.is_file():
+            raise ValueError('storage_backup_incomplete')
+        with path.open('rb') as stream:
+            digest.update(hashlib.file_digest(stream, 'sha256').digest())
+    return digest.hexdigest()
+
+
+def _sync(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _tar(action, volume, archive, *options):
+    _run(['tar', action, '--acls', '--xattrs', '--numeric-owner', '--force-local',
+          '--file', str(archive), '--directory', str(volume), *options])
+
+
+def backup_storage(database_config, volume_dir, backup_dir, *, volume_name):
+    """在既有备份目录内原子发布 storage/；失败或重复执行不会覆盖完整快照。"""
+    config = database_config
+    volume, storage = _locations(volume_dir, backup_dir, volume_name)
+    if os.path.lexists(storage):
+        raise FileExistsError('storage_backup_exists')
+    with tempfile.TemporaryDirectory(prefix='.storage-', dir=storage.parent) as tmp:
+        staged = Path(tmp)
+        with _client_file(config) as option, (staged / 'database.sql').open('xb') as sql:
+            tables = sorted(_tables(_client(option, config['database'])))
+            # 未传表名的 mariadb-dump 会导出整库。空基线以零字节 SQL 单独表示。
+            if tables:
+                _run(['mariadb-dump', option, '--single-transaction', '--quick', '--skip-lock-tables',
+                      '--skip-add-locks', '--no-tablespaces', '--hex-blob', '--', config['database'], *tables],
+                     stdout=sql)
+        # 始终创建 0 级完整归档。GNU tar 的目录清单可在恢复时安全清除升级新增的文件。
+        index = staged / 'tar.index'
+        _tar('--create', volume, staged / 'volume.tar', '--sparse', '--one-file-system',
+             '--listed-incremental=' + str(index), '--level=0', '.')
+        index.unlink()
+        if tables and not (staged / 'database.sql').stat().st_size:
+            raise ValueError('storage_backup_incomplete')
+        manifest = {'format': 1, 'target': _target(config, volume_name), 'tables': tables,
+                    'sha256': _checksum(staged, tables)}
+        (staged / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        for path in (*staged.iterdir(), staged):
+            _sync(path)
+        staged.rename(storage)
+        _sync(storage.parent)
+
+
+def restore_storage(database_config, volume_dir, backup_dir, *, volume_name):
+    """恢复同库同卷。发生 I/O 或 DDL 故障时保持停机，可从同一完整快照重新执行。"""
+    config = database_config
+    volume, storage = _locations(volume_dir, backup_dir, volume_name)
+    manifest_path = storage / 'manifest.json'
+    if storage.is_symlink() or manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError('storage_backup_incomplete')
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    if not isinstance(manifest, dict) or manifest.get('format') != 1:
+        raise ValueError('storage_backup_invalid')
+    if manifest.get('target') != _target(config, volume_name):
+        raise ValueError('storage_backup_target_mismatch')
+    tables = manifest.get('tables')
+    sql = storage / 'database.sql'
+    if (not isinstance(tables, list) or any(type(t) is not str or t not in OWNED_TABLES for t in tables)
+            or tables != sorted(set(tables)) or manifest.get('sha256') != _checksum(storage, tables)
+            or bool(tables) != bool(sql.stat().st_size)):
+        raise ValueError('storage_backup_invalid')
+    archive = storage / 'volume.tar'
+    _tar('--list', volume, archive)
+    with _client_file(config) as option:
+        client = _client(option, config['database'])
+        extra = _tables(client) - set(tables)
+        if tables:
+            with sql.open('rb') as stream:
+                _run(client, stdin=stream)
+        if extra:
+            names = ','.join(f'`{name}`' for name in sorted(extra))
+            _run([*client, '--execute', 'SET SESSION FOREIGN_KEY_CHECKS=0; DROP TABLE ' + names])
+    _tar('--extract', volume, archive, '--listed-incremental=' + os.devnull, '--same-owner', '--same-permissions')

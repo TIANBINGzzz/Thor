@@ -3,6 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+from runtime.run_schema import upgrade_run_database
 from runtime.run_store import RunStore
 
 
@@ -13,9 +14,10 @@ SOURCE_EVENT = {'type': 'knowledge.sources', 'payload': {'items': [{
 
 
 class KnowledgeRunStoreTests(unittest.TestCase):
-    def test_opening_existing_database_drops_private_table_and_preserves_replay(self):
+    def test_upgrading_existing_database_drops_private_table_and_preserves_replay(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / 'runs.sqlite3'
+            upgrade_run_database(path)
             with RunStore(path) as store:
                 store.create_run('knowledge-run', status='running')
                 source = store.append_event('knowledge-run', SOURCE_EVENT)
@@ -25,6 +27,8 @@ class KnowledgeRunStoreTests(unittest.TestCase):
                     CREATE TABLE IF NOT EXISTS run_knowledge_sources AS
                     SELECT run_id, 'k1' AS ref, 'private-chunk' AS chunk_id FROM runs
                 """)
+                store._connection.execute('PRAGMA user_version = 0')
+            upgrade_run_database(path)
             with RunStore(path) as reopened:
                 table = reopened._connection.execute(
                     "SELECT name FROM sqlite_master WHERE type='table' AND name='run_knowledge_sources'"

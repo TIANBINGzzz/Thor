@@ -85,11 +85,13 @@ class SnapshotConfigTests(unittest.TestCase):
 
     def test_startup_profiles_and_run_store_preserve_snapshot(self):
         import server
+        from runtime.run_schema import upgrade_run_database
         from runtime.run_store import RunStore
         profile = server._startup_profile(server.load_execution_entry('conversation'))
         self.assertIs(profile['_client_runtime'].get('system_prompt_snapshot', True), True)
         with TemporaryDirectory() as directory:
             path = Path(directory) / 'runs.sqlite3'
+            upgrade_run_database(path)
             with RunStore(path) as store:
                 store.create_run('r', tenant_id='t', user_id='u', business_session_id='s')
                 store.save_client_runtime('r', {'system_prompt_snapshot': False})

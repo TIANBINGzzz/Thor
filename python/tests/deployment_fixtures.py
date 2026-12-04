@@ -22,7 +22,7 @@ def deployment_document(values=None):
 def application_document():
     return {'config-database': {'host':'db.test','port':3306,'database':'test','username':'test',
             'password':'private-db','encryption-key':'dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHR0dHQ=','tls-ca':'','timeout-seconds':10},
-            'server': {'host': '127.0.0.1', 'port': 4310, 'run-db': '.scribe-runs/runs.sqlite3'},
+            'server': {'host': '127.0.0.1', 'port': 4310, 'run-db': ':memory:'},
             'tools': {'officecli': 'officecli', 'libreoffice': '', 'uno-python': '',
                       'render-image': 'ccsdkscribe-renderer:local'},
             'network': {'http-proxy': '', 'https-proxy': '', 'all-proxy': '', 'no-proxy': 'localhost,127.0.0.1'},

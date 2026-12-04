@@ -2,12 +2,16 @@
 from runtime.application_config import load_application, install_application
 from runtime.deployment_config import initialize_deployment
 from runtime.config_store import configure_store
+from runtime.config_schema import check_config_database
+from runtime.run_schema import check_run_database
 
 
 def initialize_runtime(*, config_path=None):
     document = load_application(config_path)
     install_application(document)
-    configure_store(document['config-database'])
+    store = configure_store(document['config-database'])
+    check_config_database(store.engine)
+    check_run_database(document['server']['run-db'])
     return initialize_deployment()
 
 

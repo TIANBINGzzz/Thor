@@ -11,6 +11,7 @@ import httpx
 import server
 from runtime.artifact_delivery import ArtifactDelivery
 from runtime.protocol import AgentRunRequest
+from runtime.run_schema import upgrade_run_database
 from runtime.run_store import RunStore
 from runtime.session_actor import SessionActor
 from tests.test_session_actor import FakeClientWorker
@@ -26,6 +27,7 @@ class ArtifactRuntimeTests(unittest.IsolatedAsyncioTestCase):
         for succeeds in (True, False):
             with self.subTest(succeeds=succeeds), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
+                upgrade_run_database(root / 'runs.sqlite3')
                 store = RunStore(root / 'runs.sqlite3')
                 self.addCleanup(store.close)
                 store.create_run('run_01', metadata={'domainName': 'files.test'})
@@ -68,6 +70,7 @@ class ArtifactRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_run_terminal_waits_for_upload_and_replay_matches_state(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            upgrade_run_database(root / 'runs.sqlite3')
             store = RunStore(root / 'runs.sqlite3')
             sending, release = asyncio.Event(), asyncio.Event()
             async def upload(request):

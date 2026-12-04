@@ -32,6 +32,9 @@ ENTRYPOINT ["python", "/opt/scribe/document_conversion.py"]
 FROM document-base AS runtime
 ARG PIP_INDEX_URL
 WORKDIR /app
+# 维护命令使用原生数据库客户端导出和还原，运行进程只持有 DML 账号。
+RUN apt-get update && apt-get install -y --no-install-recommends mariadb-client \
+    && rm -rf /var/lib/apt/lists/*
 # 随源码交付固定版本，构建不访问GitHub；仍核验上游哈希。路径仅属于容器。
 COPY deploy/vendor/officecli/officecli-linux-x64 /usr/local/bin/officecli
 COPY deploy/vendor/officecli/LICENSE /usr/local/share/licenses/officecli/LICENSE
@@ -46,7 +49,7 @@ COPY .claude/ ./.claude/
 COPY .mcp.json ./
 COPY --chown=10001:10001 --chmod=0400 config/application.production.yml ./config/application.yml
 # Fixed /app paths are container-scoped; deployment helpers run from this image.
-COPY deploy/entrypoint.py deploy/smoke.py ./deploy/
+COPY deploy/entrypoint.py deploy/storage_backup.py deploy/smoke.py ./deploy/
 # COPY 的 chmod 也作用于新建父目录；目录必须可进入，配置仍保持只读。
 RUN chmod 0500 /app/config \
     && mkdir -p /app/.scribe-runs/claude-config && chown -R scribe:scribe /app/.scribe-runs

@@ -8,6 +8,48 @@ import unittest
 
 
 class DeploymentYamlTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'posix' and shutil.which('flock'), 'Linux deployment shell and lock')
+    def test_failed_upgrade_keeps_backup_and_restore_starts_previous_image(self):
+        script = Path(__file__).with_name('deploy.sh').resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            docker = root / 'docker'
+            docker.write_text('''#!/bin/sh
+echo "$CCSDK_IMAGE $*" >> "$LOG"
+case "$*" in
+  "compose version --short") echo 2.30.1 ;;
+  *"ps -aq runtime"*) echo old-container ;;
+  *".Destination"*) echo fixture-data ;;
+  *".Image}}"*) echo sha256:previous ;;
+  *".State.Running}}"*|*".HostConfig.Init}}"*) echo true ;;
+  *".HostConfig."*) echo 1024 ;;
+  *"runtime backup "*) mkdir "$SNAPSHOT/storage" ;;
+  *"runtime upgrade") exit 11 ;;
+  *"ps -q runtime") echo restored-container ;;
+esac
+''', encoding='utf-8')
+            docker.chmod(0o700)
+            (root / 'application.production.yml').touch()
+            credentials = root / 'maintenance.secret.json'
+            credentials.write_text('{"password":"private-fixture"}')
+            backup = root / 'backup'
+            log = root / 'commands'
+            env = dict(os.environ, CCSDK_IMAGE='release:new', CCSDK_CONFIG_DIRECTORY=str(root),
+                       CCSDK_MAINTENANCE_FILE=str(credentials), CCSDK_DATA_VOLUME='fixture-data',
+                       SNAPSHOT=str(backup), LOG=str(log), PATH=str(root) + os.pathsep + os.environ['PATH'])
+            env.pop('CCSDK_RELEASE_DIRECTORY', None)
+            env.pop('CCSDK_APPLICATION_FILE', None)
+            failed = subprocess.run(['sh', script, 'upgrade', backup], env=env, capture_output=True, text=True)
+            self.assertNotEqual(failed.returncode, 0)
+            self.assertEqual((backup / 'previous-image').read_text().strip(), 'sha256:previous')
+            self.assertNotIn('up -d', log.read_text())
+            restored = subprocess.run(['sh', script, 'restore', backup], env=env, capture_output=True, text=True)
+            self.assertEqual(restored.returncode, 0, restored.stderr)
+            calls = log.read_text()
+            self.assertIn('runtime restore /maintenance-backup', calls)
+            self.assertIn('sha256:previous compose -f compose.yaml up -d', calls)
+            self.assertNotIn('private-fixture', calls)
+
     @unittest.skipUnless(os.name == "posix" and shutil.which("flock"), "Linux deployment shell and lock")
     def test_deploy_uses_configured_paths_and_shared_lock(self):
         import fcntl
@@ -31,7 +73,7 @@ class DeploymentYamlTests(unittest.TestCase):
                 'fi\n'
                 'if [ "$1" = inspect ]; then\n'
                 '  case "$3" in\n'
-                '    *".Config.Init"*) echo true;;\n'
+                '    *".HostConfig.Init"*) echo true;;\n'
                 '    *".HostConfig.PidsLimit"*) echo 4096;;\n'
                 '    *".HostConfig.Memory"*) echo 2147483648;;\n'
                 '  esac\n'

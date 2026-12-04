@@ -10,6 +10,7 @@ from unittest.mock import patch
 import httpx
 from tests.deployment_fixtures import file_settings
 
+from runtime.run_schema import upgrade_run_database
 from runtime.run_store import RunStore
 from tools.artifacts import publish_artifact
 
@@ -24,6 +25,7 @@ class ArtifactDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        upgrade_run_database(self.root / 'runs.sqlite3')
         self.store = RunStore(self.root / 'runs.sqlite3')
         self.addCleanup(self.store.close)
         self.store.create_run('run_01', tenant_id='tenant', user_id='user',

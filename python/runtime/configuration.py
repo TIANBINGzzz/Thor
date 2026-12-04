@@ -178,6 +178,13 @@ def execution_entry(ref=None, *, rows=None, tenant_id=None, include_knowledge=No
     entry['_attachment_policy'] = copy.deepcopy(row['config'].get('attachments', {}))
     return {'capability':entry, '_configuration':document}
 
+def validate_stored_configuration(rows):
+    """独立维护进程按库中的真实预算校验；此时尚无已启动的 Runtime。"""
+    from runtime.deployment_config import configuration_scope
+    with configuration_scope(deployment_document(rows, allow_disabled=True)):
+        validate_configuration(rows)
+
+
 def validate_configuration(rows):
     from pathlib import PurePosixPath
     import re

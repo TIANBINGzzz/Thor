@@ -31,6 +31,7 @@
 | [039](039-mysql-runtime-configuration.md) | MySQL 单源配置、逐 Run 更新 | 已采纳 | Python 管理与装配已接入；真实生产授权仍独立验收 |
 | [040](040-knowledge-base-integration.md) | 知识库按用途接入、供应商差异收进适配器 | 已采纳 | Python Runtime 已实现；59 表已改为 `runtime_*`；Java 消息/前端及真实 WeKnora 检索验收仍待完成 |
 | [041](041-optional-run-schemas.md) | Run 可选输入与输出 Schema | 已采纳 | Python 保存、校验、修正及结果查询已接入；无模板撰写通过本地回归，未部署 |
+| [042](042-deployment-storage-upgrades.md) | 部署时管理两个数据库的版本和恢复点 | 已采纳 | 配置库、运行库和部署命令已接入；客户现场单独验收 |
 
 ## 已移除的正文
 
