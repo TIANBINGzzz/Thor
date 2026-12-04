@@ -26,7 +26,7 @@
 ## 数据、凭据与验证
 
 - 真实环境测试、登录或截图，先查[测试环境与登录入口](deploy/README.md#测试环境与登录入口)：验业务结果优先用接口，验页面用内置浏览器；仅用户明确指定才操作本机浏览器。
-- 启动及宿主机参数只放完整 `config/application.yml`；能力、Skill、客户连接、数据源范围、秘密和运行预算只放 MySQL，不加载 env 或 .local 覆盖，三版本字段须一致，见[配置字段](config/README.md)。
+- 启动 YAML 保存配置库引导及宿主参数覆盖，不加载 env 或 .local 覆盖。生产模板只列配置库，开发示例列全可选字段，见[配置字段](config/README.md)。能力、Skill、客户连接、数据源范围、秘密和运行预算只放 MySQL。
 - 配置库引导凭据和加密根密钥只在私有启动 YAML，其余静态秘密加密存入 MySQL；本机真实 YAML 不提交、不进镜像，不写入代码、执行资产、Prompt、日志或报告，见[ADR-039](doc/ADR/039-mysql-runtime-configuration.md)。
 - 业务 Token、Run JWT 和模型密钥用途分离；业务 Token 仅按 [REQ-001](doc/specs/engineering-requirements.md#req-001业务-token-透传与按-mcp-注入) 注入选定 MCP，不修改全局环境或跨 Run 复用凭据。
 - 真实问数使用临时进程配置和只读查询，与独立基准对照；真实租户值、内部 ID、原始结果及私密验证材料留在忽略目录，不提交 Git。

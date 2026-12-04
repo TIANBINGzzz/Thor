@@ -50,8 +50,8 @@ COPY .mcp.json ./
 COPY --chown=10001:10001 --chmod=0400 config/application.production.yml ./config/application.yml
 # Fixed /app paths are container-scoped; deployment helpers run from this image.
 COPY deploy/entrypoint.py deploy/storage_backup.py deploy/smoke.py ./deploy/
-# COPY 的 chmod 也作用于新建父目录；目录必须可进入，配置仍保持只读。
-RUN chmod 0500 /app/config \
+# 镜像中的所有 Python 入口使用容器端口、数据卷和工具路径的默认值。
+RUN touch python/runtime/.runtime-image && chmod 0500 /app/config \
     && mkdir -p /app/.scribe-runs/claude-config && chown -R scribe:scribe /app/.scribe-runs
 USER 10001:10001
 RUN PYTHONPATH=python python -m data_access validate

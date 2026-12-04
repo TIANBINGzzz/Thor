@@ -12,11 +12,11 @@ server: # 监听与持久化，路径相对启动工作目录，从仓库根目�
   host: 127.0.0.1 # 本机监听地址；容器使用 0.0.0.0。
   port: 4310 # HTTP 监听端口；标准容器契约固定为 4310。
   run-db: .scribe-runs/runs.sqlite3 # Run SQLite 库位置，生产必须位于持久化卷。
-tools: # 宿主机工具；仅 libreoffice/uno-python 可留空，其余必填。
-  officecli: officecli # 必填；可填 officecli 从 PATH 查找，Windows 可用 ${LOCALAPPDATA} 路径。
+tools: # 开发机工具路径；安装位置不在 PATH 时填写实际路径。
+  officecli: officecli # 从 PATH 查找；Windows 可填 ${LOCALAPPDATA}/OfficeCLI/officecli.exe。
   libreoffice: "" # LibreOffice 入口，空值时自动查找。
   uno-python: "" # 具备 UNO 模块的 Python 入口，空值时使用渲染器约定。
-  render-image: ccsdkscribe-renderer:local # 必填；Windows 文档渲染使用的容器镜像名称。
+  render-image: ccsdkscribe-renderer:local # Windows 文档渲染默认使用此镜像。
 network: # 模型和工具的出站网络设置；空代理覆盖旧进程代理，MySQL 配置库 始终直连。
   http-proxy: "" # HTTP 出站代理，留空表示不使用。
   https-proxy: "" # HTTPS 出站代理，留空表示不使用。

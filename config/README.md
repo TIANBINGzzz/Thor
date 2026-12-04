@@ -22,7 +22,11 @@ MySQL 是可编辑配置的唯一来源。启动 YAML 只保存配置库引导�
 
 启动从 config/application.yml 连接配置库，校验后加载进程设置。每个新 Run 在同一读事务中只读取选定能力及所需资源，执行中保持不变；不轮询、不广播、不维护发布表。数据库不可达时新请求失败，已经取得配置的 Run 继续执行。普通业务请求不能覆盖配置。
 
-从 [application.example.yml](application.example.yml) 或 [application.production.yml](application.production.yml) 准备完整私有启动文件；三个启动文件字段及类型一致。真实文件与加密根密钥不提交、不进镜像。配置库自身的连接凭据不能存入待连接的库，根密钥也不与密文同库。API Key、数据库密码、静态 MCP Header 和 setting 秘密字段加密存入 MySQL，管理读取不返回原值，PUT/PATCH 中 null 表示保留，省略字段的 PATCH 不修改原值。
+容器部署从 [application.production.yml](application.production.yml) 复制私有启动文件，只需填写 `config-database`。地址、库名、账号、密码和 Fernet 根密钥必填。端口默认 3306，连接超时默认 10 秒；使用 TLS 时填写 `tls-ca`，省略或留空表示不启用 TLS。镜像默认监听 `0.0.0.0:4310`，运行记录写入 `/app/.scribe-runs/runs.sqlite3`，使用内置文档工具。对外端口通过 Compose 的 `CCSDK_HOST_PORT` 调整。出站代理默认关闭，两个诊断开关默认均为 false。
+
+原生启动默认监听 `127.0.0.1:4310`，运行记录路径相对启动目录。[开发示例](application.example.yml) 列出全部字段，含 Windows 工具路径和渲染镜像。已有完整 YAML 和局部覆盖都按显式值生效；未知字段、重复键和非法值会阻止启动。
+
+私有启动文件与根密钥由部署方保管，不提交 Git、不进镜像。API Key、业务数据库密码、静态 MCP Header 和 setting 秘密字段加密存入 MySQL。对这些秘密，管理接口只返回是否已配置；PUT/PATCH 中秘密字段为 null 表示保留，PATCH 省略字段也保留原值。
 
 配置管理 API、表关系和预算语义见 [配置中心契约](../doc/specs/runtime-config-center.md)。当前表定义在 [config_store.py](../python/runtime/config_store.py)。结构或已有 JSON 数据契约变化时在 [Alembic 版本目录](../python/config_migrations/versions/)新增有序 revision；历史 revision 保持固定。首装、版本校验、停机升级和恢复见[部署操作](../deploy/README.md#首装升级与恢复)。模板、工具和数据库知识随可信代码交付，启用的模板由能力的 `config.templates` 决定。
 

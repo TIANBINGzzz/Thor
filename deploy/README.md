@@ -11,7 +11,7 @@
 
 ## 本地开发
 
-安装 requirements.txt，从 config/application.example.yml 准备完整 config/application.yml。先按[首装、升级与恢复](#首装升级与恢复)初始化两库，再用 python python/server.py 或 npm start 启动；监听地址、端口取 application.server。私有文件留在本机，只加载启动 YAML。
+安装 requirements.txt，从 config/application.example.yml 准备本机 config/application.yml，按需填写工具路径。先按[首装、升级与恢复](#首装升级与恢复)初始化两库，再用 python python/server.py 或 npm start 启动。私有文件留在本机，只加载启动 YAML。
 
 回归使用 `npm test`；部署配置回归用 `python -m unittest discover -s deploy -p "test_*.py"`。需要审阅数据库正文的本地副本时，运行 `python python/export_capability_snapshot.py <capabilityRef>`；它只读当前配置库并写入能力包，Runtime 不读取该快照。真实 API/模型验证用 `deploy/smoke.py`，必须传本次获准的 `--tenant` 和 `--domain-name`；单元测试不能代替真实模型、Java 授权和成稿验收。
 
@@ -32,9 +32,9 @@ Flow 模板的 Codeup 服务连接、代码源、分支及主机组 ID 由实际
 ## 配置与边界
 
 - 启动文件从 config/application.production.yml 填写，客户配置及静态秘密只在 MySQL 维护。模板凭据不可直接启动，不将真实配置打入镜像。
-- 主机预先准备 CCSDK_CONFIG_DIRECTORY/application.production.yml；也可用 CCSDK_APPLICATION_FILE 选择已填好的完整 YAML。deploy.sh 的相对路径基准为脚本所在 deploy 目录；直接使用 Compose 时为 Compose 项目目录。部署脚本只选挂载源、镜像及资源参数，不覆盖应用配置字段。
+- 主机预先准备 CCSDK_CONFIG_DIRECTORY/application.production.yml，只需填写配置库一节；也可用 CCSDK_APPLICATION_FILE 选择私有 YAML。deploy.sh 的相对路径基准为脚本所在 deploy 目录；直接使用 Compose 时为 Compose 项目目录。
 - YAML 只读挂载到 /app/config/application.yml，配置文件及父目录须允许 UID 10001 读取/进入，不用 chmod 777。缺失挂载源直接失败，不自动生成空文件或目录。数据库 CA 按 数据库连接 tls_ca_file 指定路径另行只读挂载，相对路径基准为 /app/config。
-- Flow 只构建和部署，不生成 env 或传输密钥包；主机须在部署前准备完整生产 YAML。镜像内生产模板只用于声明结构，不能代替实际配置。
+- Flow 只构建和部署。实际配置由主机只读挂载，宿主参数的默认值和覆盖方式见[配置字段](../config/README.md)。
 - Compose 路线需要 Docker、Compose >=2.30、flock、tar、sha256sum 及相应主机权限。标准容器端口为 4310，application.server 使用 0.0.0.0:4310，外部访问通过端口映射；代理和业务地址须从容器实际可达。
 - 配置库地址和端口按 MySQL 实际监听填写；host 网络可直连宿主机，bridge 另配置可达地址。配置库凭据、根密钥与连接超时只在启动 YAML，其余客户配置只在 MySQL。
 - CCSDK_BIND_IP 默认主机回环；跨机访问绑定内网并限制来源。SSE 反向代理关闭缓冲并配置长连接超时；JWT 时钟、issuer/audience 和密钥与 Java 一致。

@@ -83,7 +83,7 @@ stages:
             set -eu
             set +x
             umask 077
-            # 在主机 config 目录预先准备完整的 application.production.yml，只读挂载。
+            # 在主机 config 目录准备私有 application.production.yml，只读挂载。
             export CCSDK_BIND_IP='${CCSDK_BIND_IP}'
             export CCSDK_CONFIG_DIRECTORY="${CCSDK_DEPLOY_ROOT}/config"
             export CCSDK_RELEASE_DIRECTORY=..

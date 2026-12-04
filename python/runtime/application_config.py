@@ -1,4 +1,4 @@
-"""完整启动 YAML：不合并环境文件，不把配置中心凭据安装到进程环境。"""
+"""启动 YAML 只提供配置库凭据和宿主参数覆盖；配置库凭据不进入进程环境。"""
 import copy
 import os
 from pathlib import Path
@@ -8,6 +8,8 @@ from urllib.parse import urlsplit
 import yaml
 
 APPLICATION_CONFIG_FILE = Path(__file__).resolve().parents[2] / 'config/application.yml'
+# 构建 Runtime 镜像时写入。服务、维护命令和直接执行的 Python 工具共用同一套容器默认值。
+IN_RUNTIME_IMAGE = Path(__file__).with_name('.runtime-image').is_file()
 FIELDS = {
     'config-database': {'host': str, 'port': int, 'database': str, 'username': str,
                         'password': str, 'encryption-key': str, 'tls-ca': str, 'timeout-seconds': int},
@@ -43,17 +45,33 @@ def is_placeholder(value):
 
 
 def validate_application(document):
-    """所有版本使用同一字段集合；空字符串明确表示可选项自动查找或关闭。"""
-    if not isinstance(document, dict) or set(document) != set(FIELDS):
+    """只补未提供的宿主参数；非法覆盖和缺少配置库凭据仍拒绝启动。"""
+    if not isinstance(document, dict) or document.keys() - FIELDS.keys():
         raise ValueError('application_config_invalid')
+    settings = {
+        'config-database': {'port': 3306, 'tls-ca': '', 'timeout-seconds': 10},
+        'server': {'host': '127.0.0.1', 'port': 4310, 'run-db': '.scribe-runs/runs.sqlite3'},
+        'tools': {'officecli': 'officecli', 'libreoffice': '', 'uno-python': '', 'render-image': ''},
+        'network': {'http-proxy': '', 'https-proxy': '', 'all-proxy': '',
+                    'no-proxy': 'localhost,127.0.0.1,.aliyuncs.com'},
+        'diagnostics': {'timing-enabled': False, 'disable-observability': False},
+    }
+    if IN_RUNTIME_IMAGE:
+        settings['server'].update({'host': '0.0.0.0', 'run-db': '/app/.scribe-runs/runs.sqlite3'})
+        settings['tools'].update({'officecli': '/usr/local/bin/officecli', 'libreoffice': '/usr/bin/soffice',
+                                  'uno-python': '/usr/bin/python3'})
+        settings['network']['no-proxy'] = 'localhost,127.0.0.1,host.docker.internal,.aliyuncs.com'
     for section, fields in FIELDS.items():
-        values = document[section]
-        if (not isinstance(values, dict) or set(values) != set(fields)
-                or any(type(values[key]) is not kind for key, kind in fields.items())):
+        overrides = document.get(section, {})
+        if not isinstance(overrides, dict):
+            raise ValueError('application_config_invalid')
+        values = settings[section]
+        values.update(overrides)
+        if values.keys() != fields.keys() or any(type(values[key]) is not kind for key, kind in fields.items()):
             raise ValueError('application_config_invalid')
         if any(isinstance(value, str) and any(c in value for c in '\r\n\x00') for value in values.values()):
             raise ValueError('application_config_invalid')
-    database = document['config-database']
+    database = settings['config-database']
     if (not database['host'] or not database['database'] or not database['username']
             or not database['password'] or not 1 <= database['port'] <= 65535
             or database['timeout-seconds'] <= 0 or any(is_placeholder(v) for v in database.values())):
@@ -63,13 +81,14 @@ def validate_application(document):
         Fernet(database['encryption-key'].encode())
     except (ValueError, TypeError):
         raise ValueError('application_config_invalid') from None
-    server = document['server']
+    server = settings['server']
+    tools = settings['tools']
     if (not server['host'].strip() or any(c.isspace() for c in server['host'])
             or not 1 <= server['port'] <= 65535 or not server['run-db'].strip()
-            or not document['tools']['officecli'].strip() or not document['tools']['render-image'].strip()):
+            or not tools['officecli'].strip() or tools['render-image'].isspace()):
         raise ValueError('application_config_invalid')
     for field in ('http-proxy', 'https-proxy', 'all-proxy'):
-        value = document['network'][field]
+        value = settings['network'][field]
         if value:
             try:
                 url = urlsplit(value)
@@ -79,7 +98,7 @@ def validate_application(document):
                     raise ValueError()
             except ValueError:
                 raise ValueError('application_config_invalid') from None
-    return copy.deepcopy(document)
+    return settings
 
 
 def load_application(path=None):
@@ -104,7 +123,8 @@ def load_application(path=None):
 def install_application(document):
     """安装宿主机工具和网络设置；不写入任何 Run 或客户秘密。"""
     global _APPLICATION
-    _APPLICATION = validate_application(document)
+    document = validate_application(document)
+    _APPLICATION = document
     mapping = {'CCSDK_OFFICECLI_PATH': ('tools', 'officecli'),
                'CCSDK_LIBREOFFICE_PATH': ('tools', 'libreoffice'),
                'CCSDK_UNO_PYTHON': ('tools', 'uno-python'), 'CCSDK_RENDER_IMAGE': ('tools', 'render-image'),
