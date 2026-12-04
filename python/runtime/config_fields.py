@@ -2,7 +2,6 @@
 
 SETTING_SECTIONS = {'runtime': 'runtime', 'files': 'fileService', 'images': 'images', 'security': 'security'}
 SETTING_SECRET_KEYS = {
-    'images': {'apiKey'},
     'security': {'runtimeJwtSecret', 'observationJwtSecret', 'configurationJwtSecret'},
 }
 

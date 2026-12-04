@@ -178,17 +178,10 @@ class CustomerDeploymentTests(unittest.TestCase):
                     self.initialize(invalid)
                 self.assertIsNone(deployment_config._DEPLOYMENT)
 
-    def test_observation_uses_customer_override_from_startup_snapshot(self):
-        import tempfile
-        from runtime.observability import create_observer
-        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'CCSDK_OBSERVABILITY_ENABLED': ''}):
-            self.document['runtime']['observability'].update(enabled=True, storage='customer.sqlite')
+    def test_observation_path_is_rejected_in_runtime_settings(self):
+        self.document['runtime']['observability']['storage'] = 'customer.sqlite'
+        with self.assertRaisesRegex(ValueError, 'deployment_config_invalid'):
             self.initialize()
-            observer = create_observer(Path(folder))
-            try:
-                self.assertTrue(observer.enabled)
-            finally:
-                observer.close()
 
     def test_worker_installs_configuration_before_server_settings_are_imported(self):
         self.initialize()

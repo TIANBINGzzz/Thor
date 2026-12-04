@@ -17,7 +17,7 @@ MySQL 是可编辑配置的唯一来源。启动 YAML 只保存配置库引导�
 | `runtime_knowledge_connection` | WeKnora 等供应商连接、租户范围和加密只读凭据 | 下一 Run |
 | `runtime_knowledge_purpose`、`runtime_knowledge_library` | 用途、供应商库目录；能力在 `config.knowledgePurposes` 中引用用途 | 下一 Run |
 | `runtime_setting` 的 `runtime` 行 | 公共超时、限额、SSE 心跳、Run 队列、Worker 池及观测 | 图像、联网搜索等执行阶段超时下一 Run；进程默认参数、队列、Worker 池、观测、SSE 心跳及 HTTP 请求上限重启 |
-| `runtime_setting` 的 `files`、`images` 行 | 文件服务上传与下载分别限额；生图服务启停、地址、模型和密钥 | 下一 Run |
+| `runtime_setting` 的 `files`、`images` 行 | 文件服务上传与下载分别限额；生图开关、模型名和模型连接引用 | 下一 Run |
 | `runtime_setting` 的 `security` 行 | JWT 签发方、受众及各独立密钥 | 管理鉴权下一管理请求；执行、会话读取与观测鉴权重启 |
 
 启动从 config/application.yml 连接配置库，校验后加载进程设置。每个新 Run 在同一读事务中只读取选定能力及所需资源，执行中保持不变；不轮询、不广播、不维护发布表。数据库不可达时新请求失败，已经取得配置的 Run 继续执行。普通业务请求不能覆盖配置。
@@ -32,9 +32,11 @@ MySQL 是可编辑配置的唯一来源。启动 YAML 只保存配置库引导�
 
 数据库 `tenant_ids` 默认只允许 `self`，每轮从 Java 已认证后透传的业务 Token 解析；额外测试范围遵循 [REQ-001](../doc/specs/engineering-requirements.md#req-001业务-token-透传与按-mcp-注入)。发现连接不授予能力或数据权限，TLS 显式配置，不自动降级。业务数据库 CA/SQLite 相对路径以 config 目录为基准，配置库 CA 同样按 config 目录解析。
 
-能力用 `model_ref` 选择兼容 Anthropic 协议的 SDK 模型，用 `config.runtime` 设置推理参数。目录的 `thinking_modes`、`effort_options` 为支持的选项数组，null 表示尚未声明，空数组表示不接受显式选项；管理保存检查已声明范围。图像模型单独配在 `images` 行。
+能力用 `model_ref` 选择兼容 Anthropic 协议的 SDK 模型，用 `config.runtime` 设置推理参数。目录的 `thinking_modes`、`effort_options` 为支持的选项数组，null 表示尚未声明，空数组不接受显式选项。管理保存时检查已声明的范围。
 
-视频能力包通过静态 `modelConnectionRef` 引用 `yyapi-video`。仅装配该能力的 Operation 时，Worker 才收到这条连接的地址与密钥。视频模型名和文件字节上限来自该能力的 `config.params`。
+生图在 `settings/images` 的 `value` 中配置，例如 `{"enabled":true,"model":"qwen-image-3.0","connectionRef":"image-service"}`。地址和密钥填在所引用的模型连接，地址须支持 `/images/generations`。首装默认关闭，启用时填写模型名并选择已启用的连接。升级会按旧地址和密钥复用匹配的连接或另建一条，实际引用可在该设置中查看。
+
+视频能力默认引用 `yyapi-video`。要换供应商，将 `video-generation` 的 `config.modelConnectionRef` 设为支持 `/videos` 的模型连接。通过 PATCH 将该键设为 null 可恢复包内默认值。视频模型名和文件字节上限仍在 `config.params`。仅声明生图工具或相应视频 Operation 的能力会收到该工具使用的连接。
 
 Worker 仅接收当轮模型、预算、所需数据库和 MCP 配置，不接收配置库密码、根密钥及控制面 JWT 密钥；SDK 环境不接收数据库秘密。Run JWT、管理 JWT、观测 JWT 和业务 Token 各自独立。可信 Worker 不构成生产 OS 沙箱。
 

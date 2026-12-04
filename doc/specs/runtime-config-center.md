@@ -13,6 +13,8 @@ flowchart LR
   capability -. config.knowledgePurposes .-> purpose[runtime_knowledge_purpose]
   purpose --> library[runtime_knowledge_library] --> kbconnection[runtime_knowledge_connection]
   setting[runtime_setting] --> run[逐 Run 配置装配]
+  setting -. images.value.connectionRef .-> connection
+  capability -. config.modelConnectionRef .-> connection
   capability --> run
 ```
 

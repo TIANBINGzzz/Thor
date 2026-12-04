@@ -62,6 +62,9 @@ class VideoGenerationTests(unittest.IsolatedAsyncioTestCase):
 
     async def run_tool(self, serve, *, args=None, parallel=False, max_bytes=4096):
         rows = video_rows()
+        rows['capabilities'][REF]['config']['modelConnectionRef'] = 'customer-video'
+        rows['model_connections']['customer-video'] = {
+            **rows['model_connections'].pop('yyapi-video'), 'ref': 'customer-video'}
         rows['capabilities'][REF]['config']['params']['max_bytes'] = max_bytes
         selected = execution_entry(REF, rows=rows)
         events = []

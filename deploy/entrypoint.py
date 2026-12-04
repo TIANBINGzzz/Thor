@@ -28,7 +28,7 @@ def maintain(args):
         from runtime.run_schema import upgrade_run_database
 
         store = configure_store(database)
-        revision = upgrade_config_database(store)
+        revision = upgrade_config_database(store, run_db=document['server']['run-db'])
         initialize_configuration(store, initial)
         version = upgrade_run_database(document['server']['run-db'])
         print(f'MySQL {revision}, SQLite {version}')

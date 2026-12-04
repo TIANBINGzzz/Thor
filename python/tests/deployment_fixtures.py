@@ -36,16 +36,16 @@ def configuration_rows():
     rows['knowledge_purposes'] = {}
     rows['knowledge_libraries'] = {}
     document = deployment_document()
-    rows['settings'] = settings_rows(document)
+    apply_settings(rows, document)
     # 数据目录验证仍需要来源声明；无真实业务查询会连接此地址。
     rows['database_connections']['schoolDoubleHigh']['enabled'] = True
     return rows
 
 
-def settings_rows(document):
+def apply_settings(rows, document):
     from copy import deepcopy
     from runtime.config_fields import SETTING_SECTIONS, SETTING_SECRET_KEYS
-    result = {}
+    rows['settings'] = {}
     for ref, section in SETTING_SECTIONS.items():
         value = deepcopy(document.get(section, {}))
         secrets = {key: value.pop(key) for key in SETTING_SECRET_KEYS.get(ref, ()) if key in value}
@@ -54,8 +54,15 @@ def settings_rows(document):
             value['limits'].pop('max-turns')
             for name in ('execution-ms', 'mcp-http-ms'):
                 value['timeouts'].pop(name)
-        result[ref] = {'ref': ref, 'value': value, 'secrets': secrets or None}
-    return result
+        elif ref == 'images':
+            value.setdefault('enabled', bool(value))
+            if 'baseUrl' in value or 'apiKey' in value:
+                provider = 'image-service'
+                rows['model_connections'][provider] = {
+                    'ref': provider, 'name': '生图服务', 'enabled': True, 'parameters': {},
+                    'base_url': value.pop('baseUrl', ''), 'api_key': value.pop('apiKey', '')}
+                value['connectionRef'] = provider
+        rows['settings'][ref] = {'ref': ref, 'value': value, 'secrets': secrets or None}
 
 
 def database_row(ref, value):
@@ -76,12 +83,11 @@ def patch_configuration(document):
     def read(*args, **kwargs):
         values = document() if callable(document) else document
         rows = configuration_rows()
-        rows['settings'] = settings_rows({'runtime': deployment_document()['runtime'], **values})
         model = values.get('model')
         if model is not None:
-            for row in rows['model_connections'].values():
-                row.update(base_url=model.get('baseUrl',''), api_key=model.get('apiKey',''),
-                           parameters=model.get('parameters', {}))
+            rows['model_connections']['default'].update(
+                base_url=model.get('baseUrl',''), api_key=model.get('apiKey',''), parameters=model.get('parameters', {}))
+        apply_settings(rows, {'runtime': deployment_document()['runtime'], **values})
         for ref, row in rows['mcp_servers'].items():
             value = values.get(ref+'Mcp')
             if value is not None:

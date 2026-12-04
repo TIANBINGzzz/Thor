@@ -198,15 +198,36 @@ class ConfigurationFormTests(unittest.TestCase):
         self.assertIsNone(response.json()['headers'])
         self.assertEqual(self.store.get('mcp_servers', 'example', public=False)['headers'], {'X-Key': 'test-key'})
 
-    def test_setting_update_keeps_redacted_secrets_on_full_save(self):
+    def test_image_connection_switch_and_key_rotation_apply_to_the_next_run(self):
+        from runtime.configuration import execution_entry
+        path = '/internal/config/v1/settings/images'
+        before = execution_entry('image-generation')['_configuration']['images']
+        response = self.client.put(path, headers=self.headers,
+                                   json={'value': {'connectionRef': 'default', 'model': 'new-image-model'}, 'secrets': None})
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertIsNone(response.json()['secrets'])
+        self.assertNotIn('baseUrl', response.json()['value'])
+        self.assertIsNone(self.store.get('settings', 'images', public=False)['secrets'])
+        self.store.save('model_connections', 'default', {'api_key': 'rotated-provider-key'}, partial=True)
+        after = execution_entry('image-generation')['_configuration']['images']
+        self.assertEqual(before['apiKey'], 'private-image-key')
+        self.assertEqual((after['apiKey'], after['model'], after['baseUrl']),
+                         ('rotated-provider-key', 'new-image-model', self.store.get('model_connections', 'default')['base_url']))
+
+    def test_image_connection_is_scoped_and_invalid_updates_roll_back(self):
         path = '/internal/config/v1/settings/images'
         item = self.client.get(path, headers=self.headers).json()
-        self.assertEqual(item['secrets'], {'apiKey': None})
-        item['value']['model'] = 'new-image-model'
-        response = self.client.put(path, headers=self.headers, json=item)
-        self.assertEqual(response.status_code, 200, response.text)
-        self.assertNotIn('private-image-key', response.text)
-        self.assertEqual(self.store.get('settings', 'images', public=False)['secrets'], {'apiKey': 'private-image-key'})
+        self.assertIn('connectionRef', item['value'])
+        ref = item['value']['connectionRef']
+        self.assertIn(ref, self.store.load('image-generation')['model_connections'])
+        self.assertNotIn(ref, self.store.load('national-excellence-data-qa')['model_connections'])
+        for change in ({'value': {'connectionRef': 'missing'}}, {'value': {'baseUrl': 'https://old.test'}},
+                       {'secrets': {'apiKey': 'legacy-key'}}):
+            self.assertEqual(self.client.patch(path, headers=self.headers, json=change).status_code, 400)
+        provider = '/internal/config/v1/model_connections/' + ref
+        self.assertEqual(self.client.patch(provider, headers=self.headers, json={'enabled': False}).status_code, 400)
+        self.assertEqual(self.client.delete(provider, headers=self.headers).status_code, 409)
+        self.assertEqual(self.client.get(path, headers=self.headers).json(), item)
 
     def test_image_service_disable_applies_to_next_run(self):
         from runtime.config import build_options, prepare_capability_assets

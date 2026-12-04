@@ -203,15 +203,24 @@ class Observer:
                 self.store.close()
 
 
-def create_observer(root):
+def observation_database_path(run_db):
+    if str(run_db) == ':memory:':
+        return ':memory:'
+    run_path = Path(run_db).resolve()
+    target = run_path.with_name('observation.sqlite')
+    if target.resolve() == run_path:
+        raise ValueError('observation_database_conflicts_with_run_database')
+    return target
+
+
+def create_observer(run_db):
     """观测总开关与缓冲预算来自主配置，不读取平台地址或独立配置文件。"""
-    root=Path(root)
-    config={}
+    path = observation_database_path(run_db)
     try:
         from runtime.deployment_config import application_document
         document = application_document()
         config = document.get('runtime', {}).get('observability', {})
-        if not isinstance(config, dict) or set(config)-{'enabled','storage','max-records','retention-seconds','queue-size'}:
+        if not isinstance(config, dict) or set(config)-{'enabled','max-records','retention-seconds','queue-size'}:
             raise ValueError('invalid observation configuration')
         enabled=config.get("enabled",False)
         if type(enabled) is not bool: raise ValueError('invalid enabled')
@@ -220,10 +229,10 @@ def create_observer(root):
         for key,default in [('max-records',20000),('retention-seconds',86400),('queue-size',2048)]:
             if type(config.get(key,default)) is not int or config.get(key,default)<=0:
                 raise ValueError('invalid observation limit')
-        return Observer(root/config.get("storage",".scribe-runs/observation.sqlite"),
+        return Observer(path,
             enabled=enabled,
             max_records=config.get("max-records",20000),retention_seconds=config.get("retention-seconds",86400),
             queue_size=config.get("queue-size",2048))
     except (OSError,sqlite3.Error,ValueError,TypeError,yaml.YAMLError):
         # 配置损坏或观测磁盘不可用时停采，业务进程仍能启动。
-        return Observer(root/'unused')
+        return Observer(path)

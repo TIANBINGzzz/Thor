@@ -208,7 +208,9 @@ class ConfigStore:
                 result[field] = None if public else value
         return result
 
-    def _statement_for(self, ref, pack, purpose_refs, include_security, tenant_id, include_knowledge):
+    def _statement_for(self, row, pack, purpose_refs, include_security, tenant_id, include_knowledge):
+        from runtime.configuration import operation_connection_ref
+        ref = row['ref']
         owners = {kind: relation.c.capability_ref == ref for kind, relation in RELATIONS.items()}
         related = {kind: select(relation.c.ref).where(owners[kind]) for kind, relation in RELATIONS.items()}
         capability = TABLES['capabilities']
@@ -228,8 +230,15 @@ class ConfigStore:
         connection_ref = select(model.c.connection_ref).where(model.c.ref.in_(model_ref))
         connection = TABLES['model_connections'].c.ref
         selected_connections = connection.in_(connection_ref)
-        if pack and pack.model_connection_ref:
-            selected_connections |= connection == pack.model_connection_ref
+        operation_ref = operation_connection_ref(row, pack)
+        if operation_ref:
+            selected_connections |= connection == operation_ref
+        if 'images' in row['config'].get('toolRefs', []):
+            settings = TABLES['settings']
+            image_ref = select(settings.c.value['connectionRef'].as_string()).where(
+                settings.c.ref == 'images', func.json_extract(settings.c.value, '$.enabled').is_(None)
+                | settings.c.value['enabled'].as_boolean().is_(True))
+            selected_connections |= connection.in_(image_ref)
         groups = tuple(SETTING_SECTIONS) if include_security else ('runtime', 'files', 'images')
         filters = {
             'models': model.c.ref.in_(model_ref),
@@ -259,7 +268,7 @@ class ConfigStore:
             if row is None:
                 return result
             result['capabilities'][row['ref']] = dict(row)
-            statement = self._statement_for(ref, operation_pack_for(row), knowledge_purpose_refs(ref, row['config']),
+            statement = self._statement_for(row, operation_pack_for(row), knowledge_purpose_refs(ref, row['config']),
                                             include_security, tenant_id, include_knowledge)
         bindings = []
         for resource, record in connection.execute(statement):
@@ -369,14 +378,17 @@ class ConfigStore:
                     # Schema 是完整契约，不能合并旧字段或把 const/default 的 null 当作删除。
                     value[document] = merge_document(old[document], value[document],
                         replace_fields=RUN_SCHEMA_FIELDS if resource == 'capabilities' else ())
+                provider_ref = None
+                if resource == 'settings' and ref == 'images' and 'value' in value and 'connectionRef' in value['value']:
+                    provider_ref = value['value']['connectionRef']
+                    provider_field = 'value.connectionRef'
+                    if not isinstance(provider_ref, str) or not provider_ref:
+                        invalid(provider_field, 'config_reference_missing')
                 if resource == 'capabilities' and 'config' in value:
-                    from runtime.configuration import operation_pack_for
-                    pack = operation_pack_for({'ref': ref, 'config': value['config']})
-                    if pack and pack.model_connection_ref:
-                        # 与连接删除串行，能力不会引用同时被删除的服务凭据。
-                        key = TABLES['model_connections'].c.ref
-                        if not connection.scalar(select(key).where(key == pack.model_connection_ref).with_for_update(read=True)):
-                            invalid('config.operationRefs', 'config_reference_missing')
+                    from runtime.configuration import operation_connection_ref, operation_pack_for
+                    owner = {'ref': ref, 'config': value['config']}
+                    provider_ref = operation_connection_ref(owner, operation_pack_for(owner))
+                    provider_field = 'config.modelConnectionRef'
                     refs = knowledge_purpose_refs(ref, value['config'])
                     if refs:
                         # 与用途删除串行，防止旧外键移除后产生悬空的 JSON 引用。
@@ -385,6 +397,11 @@ class ConfigStore:
                                                       .order_by(purposes).with_for_update(read=True))
                         if set(existing) != set(refs):
                             invalid('config.knowledgePurposes', 'config_reference_missing')
+                if provider_ref:
+                    # JSON 引用与连接删除串行，避免并发写入留下悬空引用。
+                    key = TABLES['model_connections'].c.ref
+                    if connection.scalar(select(key).where(key == provider_ref).with_for_update(read=True)) != provider_ref:
+                        invalid(provider_field, 'config_reference_missing')
                 for field in SECRET_FIELDS.get(resource, ()):
                     if field not in value:
                         continue
@@ -429,12 +446,19 @@ class ConfigStore:
         table = TABLES[resource]
         with self.engine.begin() as connection:
             if resource in ('mcp_servers', 'model_connections'):
-                from runtime.configuration import operation_pack_for
-                connection.execute(select(table.c.ref).where(table.c.ref == ref).with_for_update()).first()
+                from runtime.configuration import operation_connection_ref, operation_pack_for
+                ref = connection.scalar(select(table.c.ref).where(table.c.ref == ref).with_for_update())
+                if ref is None:
+                    return
                 capability = TABLES['capabilities']
                 for row in connection.execute(select(capability.c.ref, capability.c.config)).mappings():
                     pack = operation_pack_for(row)
-                    if pack and (ref in pack.services if resource == 'mcp_servers' else ref == pack.model_connection_ref):
+                    if pack and (ref in pack.services if resource == 'mcp_servers' else ref == operation_connection_ref(row, pack)):
+                        raise ValueError('config_in_use')
+                if resource == 'model_connections':
+                    settings = TABLES['settings']
+                    images = connection.scalar(select(settings.c.value).where(settings.c.ref == 'images'))
+                    if images and images.get('connectionRef') == ref:
                         raise ValueError('config_in_use')
             if resource in ('model_connections', 'models'):
                 source, field = (TABLES['models'], 'connection_ref') if resource == 'model_connections' else (TABLES['capabilities'], 'model_ref')

@@ -42,7 +42,6 @@
   },
   "observability": {
     "enabled": false,
-    "storage": ".scribe-runs/observation.sqlite",
     "max-records": 20000,
     "retention-seconds": 86400,
     "queue-size": 2048

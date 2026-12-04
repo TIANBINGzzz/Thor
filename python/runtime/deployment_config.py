@@ -230,9 +230,8 @@ def _runtime_configuration(document):
                                                       'models', 'worker-pool', 'observability'}:
         raise ValueError('deployment_config_invalid')
     observation = runtime.get('observability', {})
-    if (not isinstance(observation, dict) or set(observation) - {'enabled', 'storage', 'max-records',
+    if (not isinstance(observation, dict) or set(observation) - {'enabled', 'max-records',
             'retention-seconds', 'queue-size'} or type(observation.get('enabled')) is not bool
-            or not isinstance(observation.get('storage'), str) or not observation['storage'].strip()
             or any(type(observation.get(field)) is not int or observation[field] <= 0
                    for field in ('max-records', 'retention-seconds', 'queue-size'))):
         raise ValueError('deployment_config_invalid')

@@ -388,7 +388,7 @@ xychart-beta
 <tr><td>混合产出</td><td>同一Run可发布图片和文档，各自独立artifactId；不默认合并或打包。</td></tr>
 <tr><td>失败处理</td><td>生图失败不自动重复付费请求；发布后的上传重试遵循通用Artifact策略。已成功图片保留，不能用run.completed推断每张图ready。</td></tr>
 </tbody></table>
-<p>阿里云工作空间默认复用 ANTHROPIC_AUTH_TOKEN，并将通用地址的 /apps/anthropic 解析为 /compatible-mode/v1，无需新增云效变量。可选 CCSDK_IMAGE_BASE_URL、CCSDK_IMAGE_API_KEY 覆盖默认值；CCSDK_IMAGE_MODEL 默认 qwen-image-3.0。其他供应商须显式配置生图地址。前端和Java不传这些配置；缺少服务地址或密钥时执行准备报错，不保证在创建Run时同步返回400。模型只提交画面要求和受控文件路径。</p>
+<p>管理员在 MySQL 的 <code>settings/images</code> 中设置 <code>value.enabled</code>、<code>value.model</code> 和 <code>value.connectionRef</code>。引用的模型连接提供生图地址和加密密钥，地址须支持 <code>/images/generations</code>。保存后从下一次 Run 生效。前端和 Java 只提交画面要求和授权附件。</p>
 <p>生成PNG → 查看核验 → 发布快照 → artifact.pending → artifact.uploading → artifact.ready。ready携带文件服务fileId；不返回上游临时URL、Base64或公开下载URL。生图中的工具状态为 <code>toolKey: image.generate</code>、<code>displayName: 生成或编辑图片</code>。图片预览和下载复用Java授权文件接口。</p>
 </section>
 

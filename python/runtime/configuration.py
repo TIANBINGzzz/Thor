@@ -11,7 +11,15 @@ def setting_value(row):
 
 def settings_document(rows):
     return {SETTING_SECTIONS[ref]: setting_value(item) for ref, item in rows.items()
-            if (ref != 'files' or item['value']) and (ref != 'images' or item['value'].get('enabled', True) is not False)}
+            if ref != 'images' and (ref != 'files' or item['value'])}
+
+
+def image_connection(images, connections):
+    ref = images.get('connectionRef')
+    connection = connections.get(ref) if isinstance(ref, str) else None
+    if connection is None or images.get('enabled', True) and not connection['enabled']:
+        raise ConfigurationError('settings', 'images', 'value.connectionRef', 'image_connection_unavailable')
+    return connection
 
 
 def operation_pack_for(row):
@@ -19,6 +27,16 @@ def operation_pack_for(row):
         return None
     from capability_packs.registry import read_pack_manifest
     return read_pack_manifest(row['ref'])
+
+
+def operation_connection_ref(row, pack):
+    default = pack.model_connection_ref if pack else None
+    if 'modelConnectionRef' not in row['config']:
+        return default
+    ref = row['config']['modelConnectionRef']
+    if not default or not isinstance(ref, str) or not ref.strip():
+        raise ConfigurationError('capabilities', row['ref'], 'config.modelConnectionRef', 'operation_connection_invalid')
+    return ref
 
 
 def database_document(item):
@@ -60,12 +78,17 @@ def deployment_document(rows, capability_ref='conversation', *, allow_disabled=F
     model = rows['model_connections'][selected['connection_ref']]
     if not model['enabled'] and not allow_disabled: raise ValueError('model_connection_disabled')
     document['model'] = {'baseUrl':model['base_url'], 'apiKey':model['api_key'], 'parameters':model['parameters']}
+    images = rows['settings']['images']['value']
+    if 'images' in capability['config'].get('toolRefs', []) and images.get('enabled', True):
+        provider = image_connection(images, rows['model_connections'])
+        document['images'] = {'model': images['model'], 'baseUrl': provider['base_url'], 'apiKey': provider['api_key']}
     pack = operation_pack_for(capability)
-    if pack and pack.model_connection_ref:
+    operation_ref = operation_connection_ref(capability, pack)
+    if operation_ref:
         # 单独装配业务 Operation 的供应商连接，SDK 对话模型继续使用 model_ref。
-        upstream = rows['model_connections'].get(pack.model_connection_ref)
+        upstream = rows['model_connections'].get(operation_ref)
         if upstream is None or not upstream['enabled']:
-            raise ConfigurationError('capabilities', capability_ref, 'config.operationRefs', 'operation_connection_unavailable')
+            raise ConfigurationError('capabilities', capability_ref, 'config.modelConnectionRef', 'operation_connection_unavailable')
         document['operationConnection'] = {'baseUrl': upstream['base_url'], 'apiKey': upstream['api_key']}
     name = selected['model_name']
     document['runtime']['models'] = {'default':name, 'available':[name],
@@ -97,6 +120,7 @@ def deployment_document(rows, capability_ref='conversation', *, allow_disabled=F
 def capability_manifest(row, model_name):
     config = copy.deepcopy(row['config'])
     config.pop('attachments', None)
+    config.pop('modelConnectionRef', None)
     runtime = config['runtime']
     runtime['model'] = model_name
     tools = [*config.get('toolRefs', []), *(item['ref'] for item in row['mcps'])]
@@ -197,15 +221,24 @@ def validate_configuration(rows):
     for ref, fields in {
         'runtime': {'timeouts', 'limits', 'sse-heartbeat-ms', 'worker-pool', 'observability'},
         'files': {'baseUrl', 'remoteUrl', 'download', 'upload'},
-        'images': {'enabled', 'baseUrl', 'model'},
+        'images': {'enabled', 'connectionRef', 'model'},
         'security': {'runtimeJwtIssuer', 'runtimeJwtAudience'},
     }.items():
         value = rows['settings'][ref]['value']
         if not isinstance(value, dict) or set(value) - fields:
             raise ConfigurationError('settings', ref, 'value', 'setting_fields_invalid')
     images = rows['settings']['images']['value']
-    if 'enabled' in images and type(images['enabled']) is not bool:
+    enabled = images.get('enabled', True)
+    if type(enabled) is not bool:
         raise ConfigurationError('settings', 'images', 'value.enabled', 'boolean_required')
+    if rows['settings']['images']['secrets']:
+        raise ConfigurationError('settings', 'images', 'secrets', 'setting_secrets_invalid')
+    if enabled or 'connectionRef' in images:
+        image_connection(images, rows['model_connections'])
+    if enabled or 'model' in images:
+        name = images.get('model')
+        if not isinstance(name, str) or not name.strip() or name != name.strip():
+            raise ConfigurationError('settings', 'images', 'value.model', 'model_name_invalid')
     timeouts = rows['settings']['runtime']['value'].get('timeouts', {})
     if isinstance(timeouts, dict):
         for key, value in timeouts.items():
@@ -337,10 +370,14 @@ def validate_configuration(rows):
         if model is None: invalid('model_ref', 'config_reference_missing')
         config = row['config']
         allowed = {'runtime', 'execution', 'attachments', 'toolRefs', 'requiredToolRefs', 'instructions',
-                   'instructionRefs', 'operationRefs', 'params', 'templates', 'data', 'auth', 'knowledgePurposes',
+                   'instructionRefs', 'operationRefs', 'modelConnectionRef', 'params', 'templates', 'data', 'auth', 'knowledgePurposes',
                    *RUN_SCHEMA_FIELDS}
         if not isinstance(config, dict) or set(config) - allowed:
             invalid('config', 'capability_config_invalid')
+        if not row['enabled']:
+            ref = operation_connection_ref(row, operation_pack_for(row))
+            if ref and ref not in rows['model_connections']:
+                invalid('config.modelConnectionRef', 'config_reference_missing')
         if set(knowledge_purpose_refs(row['ref'], config)) - rows['knowledge_purposes'].keys():
             invalid('config.knowledgePurposes', 'config_reference_missing')
         for group, keys in [

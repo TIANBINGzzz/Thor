@@ -82,8 +82,24 @@ class ConfigStoreTests(unittest.TestCase):
         self.assertEqual(set(self.store.load('conversation')['model_connections']), {'primary'})
         with self.assertRaisesRegex(ValueError, 'config_in_use'):
             self.store.delete('model_connections', provider)
-        self.store.delete('capabilities', ref)
+        self.store.save('model_connections', 'custom-video', {
+            'name': '客户视频', 'base_url': 'https://custom.test/v1', 'api_key': 'custom-key',
+            'parameters': {}, 'enabled': True})
+        self.store.save('capabilities', ref, {'config': {'modelConnectionRef': 'custom-video'}}, partial=True)
+        self.assertEqual(set(self.store.load(ref)['model_connections']), {'primary', 'custom-video'})
+        self.store.save('capabilities', ref, {'config': {'modelConnectionRef': None}}, partial=True)
+        self.assertEqual(set(self.store.load(ref)['model_connections']), {'primary', provider})
+        self.store.save('capabilities', ref, {'config': {'modelConnectionRef': 'custom-video'}}, partial=True)
         self.store.delete('model_connections', provider)
+        with self.assertRaisesRegex(ValueError, 'config_in_use'):
+            self.store.delete('model_connections', 'custom-video')
+        for invalid in ('missing', '', [], 1):
+            with self.subTest(invalid=invalid), self.assertRaises(ConfigurationError):
+                self.store.save('capabilities', ref, {'config': {'modelConnectionRef': invalid}}, partial=True)
+        self.store.delete('capabilities', ref)
+        self.store.delete('model_connections', 'custom-video')
+        with self.assertRaisesRegex(ConfigurationError, 'operation_connection_invalid'):
+            self.store.save('capabilities', 'conversation', {'config': {'modelConnectionRef': 'primary'}}, partial=True)
 
     def test_internal_service_reference_prevents_mcp_deletion(self):
         self.store.save('mcp_servers','campus',{'name':'Campus','url':'https://campus.test',

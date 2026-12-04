@@ -61,6 +61,8 @@ Flow 模板的 Codeup 服务连接、代码源、分支及主机组 ID 由实际
 
 ## 独立观测接入
 
+观测库固定为启动 YAML 中 `server.run-db` 同目录的 `observation.sqlite`。从旧版升级时，位置相同会沿用原库。位置不同时，升级命令复制历史记录及采集游标，并保留原文件以便恢复。使用过自定义位置的环境，先确认升级进程能在原路径访问旧文件及其 WAL，卷外文件另行备份。若确认该路径从未生成观测库，可先在旧配置中将路径改回默认的 `.scribe-runs/observation.sqlite`。若目标已有不同的观测库，升级会停下，保留两份数据供核对。
+
 MySQL `settings/runtime` 的 `value.observability.enabled` 控制采集，重启生效。采集平台与 Runtime 使用相同 observationJwtSecret，该密钥与执行及管理密钥分离。Hawkeye 接入源填写 Runtime 根地址，实例标识及游标由平台发现和维护；替换待采库后重新登记。
 
 带专用 observation.read JWT 核对 /internal/observability/v1/info、records、snapshot、metrics；关闭返回404，缺密钥返回503，无效授权返回401。紧急停采在 application.diagnostics.disable-observability 设置 true 并重启；正常采集以 MySQL 为准。

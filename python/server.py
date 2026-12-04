@@ -56,7 +56,7 @@ RUN_TIMINGS: dict[str, telemetry.Timing] = {}
 RUN_EXECUTION_ENTRIES: dict[str, dict[str, Any]] = {}
 
 
-OBSERVATION = create_observer(PROJECT_ROOT)
+OBSERVATION = create_observer(application_settings()['server']['run-db'])
 HOST = application_settings()['server']['host']
 PORT = application_settings()['server']['port']
 MAX_PROMPT_BYTES = RUNTIME_SETTINGS.limits.prompt_bytes

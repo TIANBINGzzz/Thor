@@ -35,16 +35,16 @@ class ObservationTests(unittest.TestCase):
             root=Path(d)
             for value in ({'enabled': True, 'queue-size': 0}, {'enabled': 'yes'}, ['invalid']):
                 self.configuration(value)
-                observer=create_observer(root)
+                observer=create_observer(root/'runs.sqlite3')
                 self.assertFalse(observer.enabled)
                 observer.close()
 
     @patch.dict(os.environ, {'CCSDK_OBSERVABILITY_ENABLED': ''})
-    def test_nacos_snapshot_enables_pull_journal_and_disabled_snapshot_stops_recording(self):
+    def test_pull_journal_follows_run_database_directory(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
-            self.configuration({'enabled': True, 'storage': 'journal/events.db', 'max-records': 3})
-            observer=create_observer(root)
+            self.configuration({'enabled': True, 'max-records': 3})
+            observer=create_observer(root/'customer'/'runs.db')
             self.addCleanup(observer.close)
             self.assertTrue(observer.enabled)
             for n in range(5): observer.emit('milestone','prewarm-1',{'step':n})
@@ -52,11 +52,11 @@ class ObservationTests(unittest.TestCase):
             page=observer.read(0,10)
             self.assertTrue(page['gap'])
             self.assertEqual([r['data']['step'] for r in page['records']],[2,3,4])
-            self.assertTrue((root/'journal/events.db').is_file())
+            self.assertTrue((root/'customer'/'observation.sqlite').is_file())
             observer.close()
 
-            self.configuration({'enabled': False, 'storage': 'unused/events.db'})
-            observer=create_observer(root)
+            self.configuration({'enabled': False})
+            observer=create_observer(root/'unused'/'runs.db')
             self.assertFalse(observer.enabled)
             self.assertIsNone(observer.thread)
             self.assertIsNone(observer.store)
@@ -69,7 +69,7 @@ class ObservationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
             self.configuration({'enabled': True})
-            observer=create_observer(root)
+            observer=create_observer(root/'runs.sqlite3')
             self.assertFalse(observer.enabled)
             self.assertFalse((root/'.scribe-runs').exists())
             observer.close()
@@ -106,15 +106,15 @@ class ObservationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
             self.configuration({'enabled': True})
-            first = create_observer(root)
+            first = create_observer(root/'runs.db')
             identity = first.instance_id
             first.close()
-            second = create_observer(root)
+            second = create_observer(root/'runs.db')
             second_identity = second.instance_id
             second.close()
             self.assertEqual(second_identity, identity)
             other = root/'other'
-            third = create_observer(other)
+            third = create_observer(other/'runs.db')
             third_identity = third.instance_id
             third.close()
             self.assertNotEqual(third_identity, identity)

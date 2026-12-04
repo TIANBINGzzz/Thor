@@ -11,9 +11,11 @@ from sqlalchemy import Column, MetaData, String, Table, UniqueConstraint, func, 
 from sqlalchemy.exc import DBAPIError
 
 from runtime.configuration import validate_stored_configuration
+from runtime.observability import observation_database_path
 
 
 MIGRATION_DIRECTORY = Path(__file__).resolve().parents[1] / 'config_migrations'
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
 BASELINE_REVISION = '0001_runtime_config'
 VERSION_TABLE = 'runtime_schema_version'
 _version = Table(VERSION_TABLE, MetaData(), Column('version_num', String(32), primary_key=True))
@@ -187,44 +189,63 @@ def _check_existing_data(store, db, legacy_revision=None):
         raise RuntimeError('config_schema_data_incompatible: 请核对加密密钥、JSON 配置和关联后重试') from None
 
 
-def upgrade_config_database(store):
+def _prepare_revision(store, db, config, scripts, head):
+    baseline_revision = scripts.get_revision(BASELINE_REVISION).module
+    baseline = baseline_revision.schema
+    inspector = inspect(db)
+    tables = set(inspector.get_table_names())
+    views = set(inspector.get_view_names())
+    if (tables | views) & _legacy_names:
+        raise RuntimeError('config_schema_legacy_unsupported: 存在已知旧配置表，请先核对备份和旧版本迁移方案')
+    if views & (baseline.tables.keys() | {VERSION_TABLE}):
+        raise RuntimeError('config_schema_table_conflict: 配置表名称已被视图占用')
+    current = None
+    if VERSION_TABLE in tables:
+        _check_structure(db, _version.metadata)
+        current = _read_revision(db, head)
+        if not _known_revision(scripts, current):
+            raise RuntimeError(f'config_schema_revision_unknown: current=unknown target={head}，请核对镜像或备份')
+    if current == head:
+        from runtime.config_store import metadata as expected
+    elif current == BASELINE_REVISION or (current is None and tables & baseline.tables.keys()):
+        expected = baseline
+    else:
+        return current
+    if expected.tables.keys() - tables:
+        raise RuntimeError('config_schema_partial: 配置表不完整，请核对备份后恢复')
+    _check_structure(db, expected)
+    if current is None:
+        _check_existing_data(store, db, baseline_revision if head != BASELINE_REVISION else None)
+        command.stamp(config, BASELINE_REVISION)
+        return BASELINE_REVISION
+    return current
+
+
+def upgrade_config_database(store, *, run_db):
     """初始化或逐 revision 升级；只有完整且可验证的无版本基线可以接管。"""
     config = _alembic_config()
     scripts = ScriptDirectory.from_config(config)
     head = _head(scripts)
-    baseline_revision = scripts.get_revision(BASELINE_REVISION).module
-    baseline = baseline_revision.schema
-    with store.engine.connect() as db, _migration_lock(db), db.begin():
-        if db.dialect.name == 'sqlite':
-            db.exec_driver_sql('BEGIN IMMEDIATE')
-        inspector = inspect(db)
-        tables = set(inspector.get_table_names())
-        views = set(inspector.get_view_names())
-        if (tables | views) & _legacy_names:
-            raise RuntimeError('config_schema_legacy_unsupported: 存在已知旧配置表，请先核对备份和旧版本迁移方案')
-        if views & (baseline.tables.keys() | {VERSION_TABLE}):
-            raise RuntimeError('config_schema_table_conflict: 配置表名称已被视图占用')
-        config.attributes['connection'] = db
-        current = None
-        if VERSION_TABLE in tables:
-            _check_structure(db, _version.metadata)
-            current = _read_revision(db, head)
-            if not _known_revision(scripts, current):
-                raise RuntimeError(f'config_schema_revision_unknown: current=unknown target={head}，请核对镜像或备份')
-        present = tables & baseline.tables.keys()
-        if current == BASELINE_REVISION or (current is None and present):
-            if present != baseline.tables.keys():
-                raise RuntimeError('config_schema_partial: 配置表不完整，请核对备份后恢复')
-            _check_structure(db, baseline)
-            if current is None:
-                _check_existing_data(store, db, baseline_revision if head != BASELINE_REVISION else None)
-                command.stamp(config, BASELINE_REVISION)
-                current = BASELINE_REVISION
-        if current != head:
+    observation_path = observation_database_path(run_db)
+    if observation_path == ':memory:':
+        raise ValueError('配置升级需要持久的运行库路径')
+    with store.engine.connect() as db, _migration_lock(db):
+        config.attributes.update(connection=db, encrypt=store._encrypt, decrypt=store._decrypt,
+                                 project_root=PROJECT_ROOT, observation_path=observation_path)
+        with db.begin():
+            if db.dialect.name == 'sqlite':
+                db.exec_driver_sql('BEGIN IMMEDIATE')
+            current = _prepare_revision(store, db, config, scripts, head)
+        # MySQL 建版本表会隐式提交。先提交已验收的基线标记，转换失败后仍可从基线重试。
+        if current == head:
+            return head
+        with db.begin():
+            if db.dialect.name == 'sqlite':
+                db.exec_driver_sql('BEGIN IMMEDIATE')
             command.upgrade(config, 'head')
             if head != BASELINE_REVISION:
                 # 新字段只能在 revision 转换完毕后用当前代码读取；校验失败不提交 head。
                 _check_existing_data(store, db)
-        if _read_revision(db, head) != head:
-            raise RuntimeError(f'config_schema_upgrade_incomplete: target={head}')
+            if _read_revision(db, head) != head:
+                raise RuntimeError(f'config_schema_upgrade_incomplete: target={head}')
     return head

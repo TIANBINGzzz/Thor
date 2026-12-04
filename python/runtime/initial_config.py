@@ -45,7 +45,7 @@ def initialize_configuration(store, seed):
                        'pending-runs': 32},
             'sse-heartbeat-ms': 15000,
             'worker-pool': {'max-idle': 0, 'max-starting': 2, 'min-available-memory-mib': 1024},
-            'observability': {'enabled': False, 'storage': '.scribe-runs/observation.sqlite',
+            'observability': {'enabled': False,
                               'max-records': 20000, 'retention-seconds': 86400, 'queue-size': 2048},
         }
         connection.execute(TABLES['settings'].insert(), [

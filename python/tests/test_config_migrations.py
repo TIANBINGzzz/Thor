@@ -1,6 +1,7 @@
 """在隔离库上核验配置迁移、无版本库接管和只读启动检查。"""
 import sqlite3
 import unittest
+from functools import partial
 from pathlib import Path
 from shutil import copytree
 from tempfile import TemporaryDirectory
@@ -8,17 +9,22 @@ from textwrap import dedent
 from unittest.mock import patch
 
 from cryptography.fernet import Fernet
-from sqlalchemy import ForeignKeyConstraint, MetaData, UniqueConstraint, create_engine, inspect, select
+from sqlalchemy import Column, ForeignKeyConstraint, Integer, MetaData, UniqueConstraint, create_engine, inspect, select
 
 from runtime.config_store import ConfigStore, TABLES, metadata
 from tests.deployment_fixtures import configuration_rows
+
+HEAD = '0002_media_observation'
 
 
 class ConfigMigrationTests(unittest.TestCase):
     def setUp(self):
         from runtime.config_schema import check_config_database, upgrade_config_database
         self.check = check_config_database
-        self.upgrade = upgrade_config_database
+        self.directory = Path(self.enterContext(TemporaryDirectory()))
+        self.enterContext(patch('runtime.config_schema.PROJECT_ROOT', self.directory))
+        self.run_db = self.directory / 'volume' / 'runs.sqlite3'
+        self.upgrade = partial(upgrade_config_database, run_db=self.run_db)
         self.engine = create_engine('sqlite://')
         self.addCleanup(self.engine.dispose)
         self.store = ConfigStore(self.engine, Fernet.generate_key().decode())
@@ -30,6 +36,93 @@ class ConfigMigrationTests(unittest.TestCase):
             for ref, value in rows[resource].items():
                 self.store.save(resource, ref, value)
 
+    def install_baseline(self, *, storage='.scribe-runs/observation.sqlite', images=None, key=None, versioned=True):
+        from runtime.config_schema import BASELINE_REVISION, _version
+        metadata.create_all(self.engine)
+        self.populate()
+        settings = TABLES['settings']
+        with self.engine.begin() as db:
+            runtime = db.scalar(select(settings.c.value).where(settings.c.ref == 'runtime'))
+            runtime['observability']['storage'] = str(storage)
+            db.execute(settings.update().where(settings.c.ref == 'runtime').values(value=runtime))
+            db.execute(settings.update().where(settings.c.ref == 'images').values(
+                value=images if images is not None else {'enabled': False},
+                secrets=self.store._encrypt({'apiKey': key}) if key else None))
+            if versioned:
+                _version.create(db)
+                db.execute(_version.insert().values(version_num=BASELINE_REVISION))
+
+    def test_old_image_credentials_move_to_a_connection_without_overwriting_another(self):
+        from runtime.configuration import deployment_document
+        self.install_baseline(images={'baseUrl': 'https://old-image.test/v1', 'model': 'old-model'}, key='legacy-key')
+        self.store.save('model_connections', 'image-service', {
+            'name': '已占用', 'base_url': 'https://unrelated.test', 'api_key': 'keep-this',
+            'parameters': {}, 'enabled': True})
+        self.assertEqual(self.upgrade(self.store), HEAD)
+        rows = self.store.load('image-generation')
+        item = rows['settings']['images']
+        self.assertEqual(set(item['value']), {'enabled', 'model', 'connectionRef'})
+        self.assertIsNone(item['secrets'])
+        ref = item['value']['connectionRef']
+        self.assertNotEqual(ref, 'image-service')
+        self.assertEqual(self.store.get('model_connections', 'image-service', public=False)['api_key'], 'keep-this')
+        self.assertEqual(deployment_document(rows, 'image-generation')['images']['apiKey'], 'legacy-key')
+        with self.engine.connect() as db:
+            table = TABLES['model_connections']
+            ciphertext = db.scalar(select(table.c.api_key).where(table.c.ref == ref))
+            self.assertNotIn('legacy-key', ciphertext)
+            self.assertEqual(self.store._decrypt(ciphertext), 'legacy-key')
+        self.assertEqual(self.upgrade(self.store), HEAD)
+        self.assertEqual(self.store.get('settings', 'images')['value']['connectionRef'], ref)
+
+    def test_disabled_legacy_image_reuses_matching_connection_without_enabling_images(self):
+        conn = configuration_rows()['model_connections']['default']
+        self.install_baseline(versioned=False, images={'enabled': False, 'model': 'future', 'baseUrl': conn['base_url']},
+                              key=conn['api_key'])
+        before = self.store.list('model_connections')
+        self.upgrade(self.store)
+        self.assertEqual(self.store.list('model_connections'), before)
+        self.assertEqual(self.store.get('settings', 'images')['value'],
+                         {'enabled': False, 'connectionRef': 'default', 'model': 'future'})
+
+    def test_journal_copy_preserves_wal_epoch_cursor_and_retries_after_sql_rollback(self):
+        from runtime.observability import ObservationStore
+        old = self.directory / 'custom' / 'old.sqlite'
+        self.install_baseline(storage=old)
+        source = ObservationStore(old)
+        self.addCleanup(source.close)
+        source.append({'step': 1})
+        source.append({'step': 2})
+        with patch('runtime.config_schema.validate_stored_configuration', side_effect=ValueError()):
+            with self.assertRaisesRegex(RuntimeError, 'config_schema_data_incompatible'):
+                self.upgrade(self.store)
+        self.assertEqual(self.store.get('settings', 'runtime')['value']['observability']['storage'], str(old))
+        self.upgrade(self.store)
+        self.assertNotIn('storage', self.store.get('settings', 'runtime')['value']['observability'])
+        target = ObservationStore(self.run_db.with_name('observation.sqlite'))
+        self.addCleanup(target.close)
+        self.assertEqual(target.read(1, 10), source.read(1, 10))
+        self.assertEqual(target.read(1, 10)['records'], [{'step': 2, 'sequence': 2}])
+        target.append({'step': 3})
+        self.upgrade(self.store)
+        self.assertEqual((target.read(2, 10)['latestCursor'], source.read(2, 10)['latestCursor']), (3, 2))
+
+    def test_unavailable_custom_source_or_conflicting_destination_preserves_old_setting(self):
+        from runtime.observability import ObservationStore
+        old = self.directory / 'custom' / 'old.sqlite'
+        self.install_baseline(storage=old)
+        with self.assertRaisesRegex(RuntimeError, 'observation_source_missing'):
+            self.upgrade(self.store)
+        source = ObservationStore(old)
+        source.close()
+        target = ObservationStore(self.run_db.with_name('observation.sqlite'))
+        self.addCleanup(target.close)
+        target.append({'keep': True})
+        with self.assertRaisesRegex(RuntimeError, 'observation_target_conflict'):
+            self.upgrade(self.store)
+        self.assertEqual(target.read(0, 1)['records'][0]['keep'], True)
+        self.assertEqual(self.store.get('settings', 'runtime')['value']['observability']['storage'], str(old))
+
     def test_fresh_install_and_repeat_preserve_unrelated_tables_and_rows(self):
         with self.engine.begin() as db:
             db.exec_driver_sql('CREATE TABLE ccsdk_customer_orders (id INTEGER PRIMARY KEY)')
@@ -37,16 +130,16 @@ class ConfigMigrationTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'config_schema'):
             self.check(self.engine)
         self.assertEqual(inspect(self.engine).get_table_names(), ['ccsdk_customer_orders'])
-        self.assertEqual(self.upgrade(self.store), '0001_runtime_config')
+        self.assertEqual(self.upgrade(self.store), HEAD)
         self.assertEqual(set(inspect(self.engine).get_table_names()),
                          {*metadata.tables, 'runtime_schema_version', 'ccsdk_customer_orders'})
-        self.assertEqual(self.upgrade(self.store), '0001_runtime_config')
+        self.assertEqual(self.upgrade(self.store), HEAD)
         with self.engine.begin() as db:
             db.exec_driver_sql('PRAGMA query_only = 1')
             self.assertEqual(db.exec_driver_sql('SELECT id FROM ccsdk_customer_orders').scalar_one(), 42)
             self.assertEqual(db.exec_driver_sql('SELECT version_num FROM runtime_schema_version').scalars().all(),
-                             ['0001_runtime_config'])
-        self.assertEqual(self.check(self.engine), '0001_runtime_config')
+                             [HEAD])
+        self.assertEqual(self.check(self.engine), HEAD)
 
     def test_startup_only_requires_select_on_version_table(self):
         self.upgrade(self.store)
@@ -61,18 +154,17 @@ class ConfigMigrationTests(unittest.TestCase):
 
             raw.set_authorizer(authorize)
             try:
-                self.assertEqual(self.check(self.engine), '0001_runtime_config')
+                self.assertEqual(self.check(self.engine), HEAD)
             finally:
                 raw.set_authorizer(None)
 
     def test_matching_unversioned_config_is_adopted_without_rewriting_private_values(self):
-        metadata.create_all(self.engine)
-        self.populate()
+        self.install_baseline(versioned=False)
         ciphertext = select(TABLES['model_connections'].c.api_key)
         with self.engine.connect() as db:
             before = db.execute(ciphertext).scalars().all()
         self.assertTrue(before)
-        self.assertEqual(self.upgrade(self.store), '0001_runtime_config')
+        self.assertEqual(self.upgrade(self.store), HEAD)
         with self.engine.connect() as db:
             self.assertEqual(db.execute(ciphertext).scalars().all(), before)
 
@@ -142,8 +234,16 @@ class ConfigMigrationTests(unittest.TestCase):
             self.upgrade(self.store)
         self.assertNotIn('runtime_skill', inspect(self.engine).get_table_names())
 
+    def test_current_marker_keeps_structural_checks_on_repeat_upgrade(self):
+        self.upgrade(self.store)
+        with self.engine.begin() as db:
+            db.exec_driver_sql('DROP INDEX idx_runtime_knowledge_connection_tenant_enabled')
+        with self.assertRaisesRegex(RuntimeError, 'config_schema_structure_mismatch'):
+            self.upgrade(self.store)
+
     def test_next_revision_upgrades_ddl_and_json_once(self):
         self.upgrade(self.store)
+        self.populate()
         self.check_upgrade_to_new_contract()
 
     def test_backup_includes_table_names_retired_by_supported_revisions(self):
@@ -155,21 +255,20 @@ class ConfigMigrationTests(unittest.TestCase):
                              {*metadata.tables, config_schema.VERSION_TABLE, 'runtime_old_resource'})
 
     def test_unversioned_baseline_can_reach_a_new_required_json_contract(self):
-        metadata.create_all(self.engine)
+        self.install_baseline(versioned=False)
         self.check_upgrade_to_new_contract()
 
     def check_upgrade_to_new_contract(self):
         from runtime import config_schema
         from runtime.configuration import validate_stored_configuration
-        self.populate()
         self.store.save('model_connections', 'probe', {
             'name': 'probe', 'base_url': 'https://example.test', 'api_key': 'private',
             'parameters': {'oldLimit': 17, 'custom': 'preserved'}, 'enabled': True})
 
         def require_new_contract(rows):
-            validate_stored_configuration(rows)
             if type(rows['model_connections']['probe']['parameters'].get('newLimit')) is not int:
                 raise ValueError('newLimit_required')
+            validate_stored_configuration(rows)
 
         with self.assertRaisesRegex(ValueError, 'newLimit_required'):
             require_new_contract(self.store.load())
@@ -180,7 +279,7 @@ class ConfigMigrationTests(unittest.TestCase):
                 from alembic import op
                 import sqlalchemy as sa
                 revision = '0002_test_change'
-                down_revision = '0001_runtime_config'
+                down_revision = '0002_media_observation'
 
                 def upgrade():
                     op.add_column('runtime_model_connection', sa.Column('migrated_limit', sa.Integer()))
@@ -193,8 +292,12 @@ class ConfigMigrationTests(unittest.TestCase):
                         data['newLimit'] = limit
                         db.execute(table.update().where(table.c.ref == ref).values(parameters=data, migrated_limit=limit))
                 """), encoding='utf-8')
-            with patch.object(config_schema, 'MIGRATION_DIRECTORY', scripts):
-                with self.assertRaisesRegex(RuntimeError, 'current=(0001_runtime_config|unversioned) target=0002_test_change'):
+            future_metadata = MetaData()
+            for table in metadata.sorted_tables:
+                table.to_metadata(future_metadata)
+            future_metadata.tables['runtime_model_connection'].append_column(Column('migrated_limit', Integer))
+            with patch.object(config_schema, 'MIGRATION_DIRECTORY', scripts), patch('runtime.config_store.metadata', future_metadata):
+                with self.assertRaisesRegex(RuntimeError, f'current=({HEAD}|unversioned) target=0002_test_change'):
                     self.check(self.engine)
                 with patch.object(config_schema, 'validate_stored_configuration', side_effect=ValueError('v2_invalid')):
                     with self.assertRaisesRegex(RuntimeError, 'config_schema_data_incompatible'):
@@ -222,7 +325,7 @@ class ConfigMigrationTests(unittest.TestCase):
                 with self.engine.begin() as db:
                     db.exec_driver_sql(statement)
                 for action, argument in ((self.check, self.engine), (self.upgrade, self.store)):
-                    with self.assertRaisesRegex(RuntimeError, 'current=(unknown|empty) target=0001_runtime_config') as raised:
+                    with self.assertRaisesRegex(RuntimeError, f'current=(unknown|empty) target={HEAD}') as raised:
                         action(argument)
                     self.assertNotIn('other_release', str(raised.exception))
                     self.assertNotIn('untrusted_', str(raised.exception))
