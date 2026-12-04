@@ -46,19 +46,18 @@ Flow 模板的 Codeup 服务连接、代码源、分支及主机组 ID 由实际
 
 ## 首装、升级与恢复
 
-1. DBA 创建空 MySQL 库和两个账号。启动 YAML 使用 Runtime 账号，对配置资源表授予 SELECT/INSERT/UPDATE/DELETE，对 `runtime_schema_version` 只需 SELECT。独立维护账号有本产品表的读写、建表、改表、索引、引用和删除权限，可导出和恢复这些表。在共享库使用表级授权；配置库之外的业务数据由原系统管理。
-2. 运维在受保护的文件中放置维护输入，设置 `CCSDK_MAINTENANCE_FILE` 指向该文件。示例如下，替换所有占位值；三个 JWT 密钥分别与对应调用方约定。仅首装需要 `initial`。它建立普通文本会话，模型密钥及 JWT 密钥按现有规则加密入库，之后可删除文件的 `initial` 部分。维护输入通过标准输入只交给一次性容器。
+1. DBA 创建 MySQL 库，并在启动 YAML 的 `config-database` 中配置账号。可以始终共用这一个账号；执行升级需要它对本产品表有建表、改表、索引及数据读写权限，普通运行只需要产品表的数据读写权限。若和其他产品共用数据库，可按本产品表授权；数据库里的其他业务表由原系统管理。
+2. 只有首次初始化空库时，才需要另备初始配置 JSON，并设置 `CCSDK_INITIAL_CONFIG_FILE` 指向它。文件只含模型和 JWT 密钥等初始数据，不含 MySQL 账号；三个 JWT 密钥分别与对应调用方约定。初始模型密钥及 JWT 密钥按现有规则加密入库，之后不再需要此文件。部署脚本会把它通过标准输入只交给一次性升级容器。
 
    ```json
-   {"username":"<升级账号>","password":"<升级密码>",
-    "initial":{"model":{"name":"<模型名>","baseUrl":"<HTTPS 模型地址>","apiKey":"<供应商密钥>"},
+   {"initial":{"model":{"name":"<模型名>","baseUrl":"<HTTPS 模型地址>","apiKey":"<供应商密钥>"},
                "security":{"runtimeJwtSecret":"<执行密钥>","observationJwtSecret":"<观测密钥>","configurationJwtSecret":"<管理密钥>"}}}
    ```
 
-3. 停止新 Run 和管理写入，等待在途 Run 完成。保留旧镜像及对应的私有启动 YAML、CA、根密钥；秘密单独保管。执行 `sh deploy/deploy.sh upgrade "$backup_dir"`，指定一个新的私有备份目录。脚本停止服务，备份本产品 MySQL 表和整个数据卷，执行升级，用 Runtime 账号执行 `--check`，再启动并等候健康检查。业务冒烟通过后开放流量。
+3. 停止新 Run 和管理写入，等待在途 Run 完成。保留旧镜像及对应的私有启动 YAML、CA、根密钥；秘密单独保管。执行 `sh deploy/deploy.sh upgrade "$backup_dir"`，指定一个新的私有备份目录。脚本停止服务，备份本产品 MySQL 表和整个数据卷，再用启动 YAML 中的同一个 MySQL 账号执行升级、`--check`，然后启动并等候健康检查。业务冒烟通过后开放流量。
 4. 维护窗口内失败时，使用同一新制品执行 `sh deploy/deploy.sh restore "$backup_dir"`。该命令用备份覆盖本产品数据及数据卷，恢复备份时的镜像；若私有 YAML 也变了，另设 `CCSDK_ROLLBACK_APPLICATION_FILE` 指向原文件。首装前没有服务时恢复后保持停机。开放流量后再恢复会丢失备份以来的新写入。单独备份用 `sh deploy/deploy.sh backup "$backup_dir"`，完成后恢复原运行状态。
 
-普通 `deploy.sh` 与镜像 `--check` 只校验当前版本。无版本 MySQL 只接管完整匹配的当前基线；未知结构须先核对，不能直接标版本。SQLite 对已知旧版逐步转换。本机非容器首装可在仓库根目录用 `python deploy/entrypoint.py upgrade` 并从标准输入传同一维护 JSON，实际改库前按本机存储方式备份。Compose 相对路径基准同上。
+普通 `deploy.sh` 与镜像 `--check` 只校验当前版本。无版本 MySQL 只接管完整匹配的当前基线；未知结构须先核对，不能直接标版本。SQLite 对已知旧版逐步转换。本机非容器升级可在仓库根目录用 `python deploy/entrypoint.py upgrade`；仅首装时从标准输入传上述初始配置 JSON。实际改库前按本机存储方式备份。`CCSDK_INITIAL_CONFIG_FILE` 相对路径基准为 `deploy` 目录，完整路径也可直接使用。
 
 ## 独立观测接入
 

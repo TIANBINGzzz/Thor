@@ -23,6 +23,13 @@ application_file=${CCSDK_APPLICATION_FILE:-$config_directory/application.product
 [ -f "$application_file" ] || { echo "Missing application.production.yml." >&2; exit 1; }
 application_parent=$(cd "$(dirname "$application_file")" && pwd -P)
 export CCSDK_APPLICATION_FILE="$application_parent/$(basename "$application_file")"
+initial_config_file=${CCSDK_INITIAL_CONFIG_FILE:-}
+if [ -n "$initial_config_file" ]; then
+    case "$initial_config_file" in
+        /*) ;;
+        *) initial_config_file="$(pwd -P)/$initial_config_file" ;;
+    esac
+fi
 # Prevent two host deployment jobs from replacing the same service concurrently.
 exec 9>"${CCSDK_DEPLOY_LOCK_FILE:-$config_directory/deploy.lock}"
 flock -n 9 || { echo 'Another deployment is running.' >&2; exit 1; }
@@ -50,7 +57,7 @@ storage() {
     compose run --rm -T --no-deps --pull never --user 0:0 \
         --cap-add DAC_OVERRIDE --cap-add CHOWN --cap-add FOWNER \
         --volume "$backup_directory:/maintenance-backup" runtime "$1" /maintenance-backup \
-        --volume-name "$data_volume" < "$maintenance_file"
+        --volume-name "$data_volume"
 }
 
 if [ "$#" -gt 0 ]; then
@@ -59,8 +66,13 @@ if [ "$#" -gt 0 ]; then
         *) echo 'Usage: deploy.sh [upgrade|backup|restore BACKUP_DIRECTORY]' >&2; exit 2 ;;
     esac
     [ "$#" -eq 2 ] || { echo 'Specify a backup directory.' >&2; exit 2; }
-    maintenance_file=${CCSDK_MAINTENANCE_FILE:?Set the private maintenance credentials file}
-    [ -r "$maintenance_file" ] || { echo 'Maintenance file unreadable.' >&2; exit 1; }
+    if [ "$action" = upgrade ]; then
+        if [ -n "$initial_config_file" ]; then
+            [ -r "$initial_config_file" ] || { echo 'Initial configuration file unreadable.' >&2; exit 1; }
+        else
+            initial_config_file=/dev/null
+        fi
+    fi
     data_volume=${CCSDK_DATA_VOLUME:-ccagentsdk-runtime-data}
     previous_container=$(compose ps -aq runtime)
     if [ -n "$previous_container" ]; then
@@ -105,7 +117,7 @@ if [ "$#" -gt 0 ]; then
             exit 0
         fi
         echo "Backup complete: $backup_directory. To recover, run deploy.sh restore with that directory."
-        compose run --rm -T --no-deps --pull never runtime upgrade < "$maintenance_file"
+        compose run --rm -T --no-deps --pull never runtime upgrade < "$initial_config_file"
     fi
 fi
 

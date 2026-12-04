@@ -15,20 +15,21 @@ def maintain(args):
 
     document = load_application(args.application)
     database = document['config-database']
-    maintenance = json.load(sys.stdin)
-    if (not isinstance(maintenance, dict) or maintenance.keys() - {'username', 'password', 'initial'}
-            or not all(isinstance(maintenance.get(k), str) and maintenance[k] for k in ('username', 'password'))
-            or maintenance['username'] == database['username']):
-        raise ValueError('separate_maintenance_credentials_required')
-    database = {**database, 'username': maintenance['username'], 'password': maintenance['password']}
     if args.action == 'upgrade':
+        payload = sys.stdin.read()
+        initial = None
+        if payload.strip():
+            maintenance = json.loads(payload)
+            if not isinstance(maintenance, dict) or maintenance.keys() - {'initial'}:
+                raise ValueError('upgrade_input_fields_invalid')
+            initial = maintenance.get('initial')
         from runtime.config_schema import upgrade_config_database
         from runtime.initial_config import initialize_configuration
         from runtime.run_schema import upgrade_run_database
 
         store = configure_store(database)
         revision = upgrade_config_database(store)
-        initialize_configuration(store, maintenance.get('initial'))
+        initialize_configuration(store, initial)
         version = upgrade_run_database(document['server']['run-db'])
         print(f'MySQL {revision}, SQLite {version}')
     else:

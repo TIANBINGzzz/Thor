@@ -30,12 +30,10 @@ esac
 ''', encoding='utf-8')
             docker.chmod(0o700)
             (root / 'application.production.yml').touch()
-            credentials = root / 'maintenance.secret.json'
-            credentials.write_text('{"password":"private-fixture"}')
             backup = root / 'backup'
             log = root / 'commands'
             env = dict(os.environ, CCSDK_IMAGE='release:new', CCSDK_CONFIG_DIRECTORY=str(root),
-                       CCSDK_MAINTENANCE_FILE=str(credentials), CCSDK_DATA_VOLUME='fixture-data',
+                       CCSDK_DATA_VOLUME='fixture-data',
                        SNAPSHOT=str(backup), LOG=str(log), PATH=str(root) + os.pathsep + os.environ['PATH'])
             env.pop('CCSDK_RELEASE_DIRECTORY', None)
             env.pop('CCSDK_APPLICATION_FILE', None)
@@ -48,7 +46,6 @@ esac
             calls = log.read_text()
             self.assertIn('runtime restore /maintenance-backup', calls)
             self.assertIn('sha256:previous compose -f compose.yaml up -d', calls)
-            self.assertNotIn('private-fixture', calls)
 
     @unittest.skipUnless(os.name == "posix" and shutil.which("flock"), "Linux deployment shell and lock")
     def test_deploy_uses_configured_paths_and_shared_lock(self):
