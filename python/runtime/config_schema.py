@@ -244,7 +244,9 @@ def upgrade_config_database(store, *, run_db):
                 db.exec_driver_sql('BEGIN IMMEDIATE')
             command.upgrade(config, 'head')
             if head != BASELINE_REVISION:
-                # 新字段只能在 revision 转换完毕后用当前代码读取；校验失败不提交 head。
+                # 结构和新字段都按目标版本核对，防止中间版本的表结构漂移带入新版本。
+                from runtime.config_store import metadata
+                _check_structure(db, metadata)
                 _check_existing_data(store, db)
             if _read_revision(db, head) != head:
                 raise RuntimeError(f'config_schema_upgrade_incomplete: target={head}')

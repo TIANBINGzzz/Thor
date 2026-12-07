@@ -58,6 +58,7 @@ TABLES = {
         Column('tls_mode', String(32), nullable=False, comment='TLS 模式：verify_identity 或 disabled'),
         Column('tls_ca_file', String(1024), comment='TLS CA 文件路径；相对路径以 config 目录为基准'),
         Column('tenant_ids', JSON, nullable=False, comment='允许访问的租户范围；self 从本轮业务 Token 解析'),
+        Column('test_tenant_id', String(255), comment='固定取数的已授权测试学校；NULL 表示关闭'),
         Column('query_timeout_seconds', Integer, nullable=False, comment='单次查询超时（秒）'),
         Column('query_max_rows', Integer, nullable=False, comment='单次查询返回行数上限'),
         Column('dynamic_sql_enabled', Boolean, nullable=False, comment='是否允许受控动态 SQL 查询'),
@@ -348,7 +349,8 @@ class ConfigStore:
         fields = set(table.c.keys()) - {'ref'}
         for field in sorted(set(value) - fields): invalid(field, 'unknown_field')
         if not partial:
-            for field in sorted(fields - set(value)): invalid(field, 'field_required')
+            required = fields - {'test_tenant_id'} if resource == 'database_connections' else fields
+            for field in sorted(required - set(value)): invalid(field, 'field_required')
             if resource == 'capabilities':
                 for key in RELATIONS:
                     if key not in relations: invalid(key, 'field_required')

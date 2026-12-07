@@ -122,6 +122,31 @@ def with_display_name(event):
     return {**event, 'payload': payload}
 
 
+class AnswerLabel:
+    """只规范正文开头的保留标记；模型可能从历史复述标记，也可能分几个增量发出。"""
+
+    def __init__(self, text: str, enabled: bool):
+        self.label = text
+        self.prefix = text + '\n\n' if enabled else ''
+        self.pending: str | None = ''
+        self.had_label = False
+
+    def feed(self, delta: str, *, final=False) -> str:
+        if self.pending is None:
+            return delta
+        text = self.pending + delta
+        if self.had_label:
+            text = text.lstrip('\r\n')
+        while text.startswith(self.label):
+            self.had_label = True
+            text = text[len(self.label):].lstrip('\r\n')
+        if not final and self.label.startswith(text):
+            self.pending = text
+            return ''
+        self.pending = None
+        return self.prefix + text if text or self.had_label else ''
+
+
 class ToolCallDisplays:
     """工具结果通常不含名称，按Run和调用作用域记住安全标识，结束后释放。"""
 

@@ -7,7 +7,9 @@ def resolve_data_access(context, source, config, catalog):
     """Run 身份只约束结果归属；数据库租户只由业务身份和可信来源配置决定。"""
     if not context.data_tenant_id:
         raise DataError('BUSINESS_IDENTITY_REQUIRED')
-    tenants = config['access']['tenantIds']
+    access = config['access']
+    fixed = access.get('testTenantId')
+    tenants = [fixed] if fixed is not None else access['tenantIds']
     resolved = []
     for tenant in tenants:
         tenant = context.data_tenant_id if tenant == 'self' else tenant
@@ -24,7 +26,7 @@ def resolve_data_access(context, source, config, catalog):
             raise DataError('TENANT_SCOPE_NOT_ENFORCED')
         allowed['queries'] = [q['id'] for q in assets['queries']]
         domains[domain] = allowed
-    policy = {'authorized_tenants': resolved, 'domains': domains,
+    policy = {'authorized_tenants': resolved, 'test_tenant_id': fixed, 'domains': domains,
               'dynamic_sql_enabled': config.get('query', {}).get('dynamic_sql_enabled', False)}
     policy['fingerprint'] = fingerprint(policy)
     return policy

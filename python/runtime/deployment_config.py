@@ -60,12 +60,15 @@ def _endpoint(section, field, *, allow_http=False):
 def validate_database_access(access):
     """来源范围必须显式登记；self 是业务 Token 租户的占位符。"""
     tenants = access.get('tenantIds') if isinstance(access, dict) else None
-    if (not isinstance(access, dict) or set(access) != {'tenantIds'}
+    if (not isinstance(access, dict) or set(access) - {'tenantIds', 'testTenantId'}
             or not isinstance(tenants, list) or not tenants
             or any(not isinstance(t, str) or not t or t != t.strip()
                    or t in {'*', 'default'} for t in tenants)
             or len(tenants) != len(set(tenants))):
         raise ValueError('deployment_config_invalid')
+    fixed = access.get('testTenantId')
+    if fixed is not None and (fixed == 'self' or fixed not in tenants):
+        raise ValueError('test_tenant_id_invalid')
 
 
 def _validated(document, *, worker=False):

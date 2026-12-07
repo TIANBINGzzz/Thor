@@ -200,6 +200,11 @@ class ArtifactDelivery:
                 raise ValueError()
             if not isinstance(data['fileName'], str) or not data['fileName'].strip():
                 raise ValueError()
+            # 逐轮标签已随开始事件持久化；恢复上传也不能将丢失标签的远端文件标为就绪。
+            started = self.store.events_after(record['runId'], event_types=('run.started',), limit=1)
+            label = started[0]['payload'].get('dataScopeLabel') if started else None
+            if label and record['name'].startswith(label) and not data['fileName'].startswith(label):
+                raise ValueError()
             if not isinstance(data['url'], str) or not data['url'] or not isinstance(data['fileSuffix'], str):
                 raise ValueError()
             return {'fileId': data['id'], 'storagePath': data['url'], 'remoteName': data['fileName'],

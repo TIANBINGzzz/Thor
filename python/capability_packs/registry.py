@@ -27,6 +27,22 @@ def run_binding(ref):
     return None
 
 
+def data_scope_output_labels(assets):
+    """根据本轮能力及其实际绑定的来源，标记双高问数正文或报告文件。"""
+    capability = assets['capability']
+    field = {'national-excellence-data-qa': '_answer_label',
+             'doublehigh-report': '_artifact_name_label'}.get(capability['ref'])
+    sources = assets.get('template_sources')
+    if sources is None:
+        sources = capability.get('data', {}).get('sourceRefs', ())
+    source = 'schoolDoubleHigh'
+    database = assets.get('_configuration', {}).get('databases', {}).get(source, {})
+    if field and source in sources and database:
+        fixed = database['access'].get('testTenantId') is not None
+        return {field: {'text': '【测试学校数据】', 'enabled': fixed}}
+    return {}
+
+
 def _directory(ref: str) -> Path:
     """将能力引用解析到固定代码根目录，不接受调用方路径。"""
     if not isinstance(ref, str) or not ENTRY_NAME.fullmatch(ref):

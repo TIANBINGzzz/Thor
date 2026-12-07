@@ -8,18 +8,20 @@ from tempfile import TemporaryDirectory
 from textwrap import dedent
 from unittest.mock import patch
 
+from alembic.script import ScriptDirectory
 from cryptography.fernet import Fernet
 from sqlalchemy import Column, ForeignKeyConstraint, Integer, MetaData, UniqueConstraint, create_engine, inspect, select
 
 from runtime.config_store import ConfigStore, TABLES, metadata
 from tests.deployment_fixtures import configuration_rows
 
-HEAD = '0002_media_observation'
+HEAD = '0003_test_school'
 
 
 class ConfigMigrationTests(unittest.TestCase):
     def setUp(self):
-        from runtime.config_schema import check_config_database, upgrade_config_database
+        from runtime.config_schema import BASELINE_REVISION, _alembic_config, check_config_database, upgrade_config_database
+        self.baseline = ScriptDirectory.from_config(_alembic_config()).get_revision(BASELINE_REVISION).module.schema
         self.check = check_config_database
         self.directory = Path(self.enterContext(TemporaryDirectory()))
         self.enterContext(patch('runtime.config_schema.PROJECT_ROOT', self.directory))
@@ -38,8 +40,9 @@ class ConfigMigrationTests(unittest.TestCase):
 
     def install_baseline(self, *, storage='.scribe-runs/observation.sqlite', images=None, key=None, versioned=True):
         from runtime.config_schema import BASELINE_REVISION, _version
-        metadata.create_all(self.engine)
-        self.populate()
+        self.baseline.create_all(self.engine)
+        with patch.dict(TABLES, {k: self.baseline.tables[v.name] for k, v in TABLES.items()}):
+            self.populate()
         settings = TABLES['settings']
         with self.engine.begin() as db:
             runtime = db.scalar(select(settings.c.value).where(settings.c.ref == 'runtime'))
@@ -51,6 +54,35 @@ class ConfigMigrationTests(unittest.TestCase):
             if versioned:
                 _version.create(db)
                 db.execute(_version.insert().values(version_num=BASELINE_REVISION))
+
+    def test_upgrading_existing_school_config_preserves_allowlist_and_starts_unpinned(self):
+        self.install_baseline()
+        with self.engine.begin() as db:
+            table = self.baseline.tables['runtime_database_connection']
+            db.execute(table.update().where(table.c.ref == 'schoolDoubleHigh').values(tenant_ids=['self', 'demo']))
+        self.assertEqual(self.upgrade(self.store), HEAD)
+        row = self.store.get('database_connections', 'schoolDoubleHigh')
+        self.assertIsNone(row['test_tenant_id'])
+        self.assertEqual(row['tenant_ids'], ['self', 'demo'])
+        self.store.save('database_connections', 'schoolDoubleHigh', {'test_tenant_id': 'demo'}, partial=True)
+        self.assertEqual(self.upgrade(self.store), HEAD)
+        self.assertEqual(self.store.get('database_connections', 'schoolDoubleHigh')['test_tenant_id'], 'demo')
+
+    def test_previous_revision_with_missing_index_cannot_be_upgraded_to_head(self):
+        from alembic import command
+        from runtime.config_schema import _alembic_config
+        self.install_baseline()
+        with self.engine.begin() as db:
+            config = _alembic_config()
+            config.attributes.update(connection=db, encrypt=self.store._encrypt, decrypt=self.store._decrypt,
+                                     project_root=self.directory, observation_path=self.directory / 'observation.sqlite')
+            command.upgrade(config, '0002_media_observation')
+            db.exec_driver_sql('DROP INDEX idx_runtime_knowledge_connection_tenant_enabled')
+        with self.assertRaisesRegex(RuntimeError, 'config_schema_structure_mismatch'):
+            self.upgrade(self.store)
+        with self.engine.connect() as db:
+            self.assertEqual(db.exec_driver_sql('SELECT version_num FROM runtime_schema_version').scalar_one(),
+                             '0002_media_observation')
 
     def test_old_image_credentials_move_to_a_connection_without_overwriting_another(self):
         from runtime.configuration import deployment_document
@@ -169,8 +201,7 @@ class ConfigMigrationTests(unittest.TestCase):
             self.assertEqual(db.execute(ciphertext).scalars().all(), before)
 
     def test_invalid_legacy_json_is_rejected_before_any_version_is_written(self):
-        metadata.create_all(self.engine)
-        self.populate()
+        self.install_baseline(versioned=False)
         settings = TABLES['settings']
         with self.engine.begin() as db:
             db.execute(settings.update().where(settings.c.ref == 'runtime').values(value={'oldLimits': {}}))
@@ -203,20 +234,20 @@ class ConfigMigrationTests(unittest.TestCase):
         )
         for statements in mutations:
             with self.subTest(statements=statements):
-                metadata.create_all(self.engine)
+                self.baseline.create_all(self.engine)
                 with self.engine.begin() as db:
                     for statement in ((statements,) if isinstance(statements, str) else statements):
                         db.exec_driver_sql(statement)
                 with self.assertRaisesRegex(RuntimeError, 'config_schema'):
                     self.upgrade(self.store)
                 self.assertNotIn('runtime_schema_version', inspect(self.engine).get_table_names())
-                metadata.drop_all(self.engine)
+                self.baseline.drop_all(self.engine)
 
     def test_missing_unique_or_foreign_key_prevents_adoption(self):
         for kind, part in ((UniqueConstraint, 'unique_constraints'), (ForeignKeyConstraint, 'foreign_keys')):
             with self.subTest(constraint=part):
                 incomplete = MetaData()
-                for item in metadata.sorted_tables:
+                for item in self.baseline.sorted_tables:
                     item.to_metadata(incomplete)
                 model = incomplete.tables['runtime_model']
                 model.constraints.remove(next(c for c in model.constraints if isinstance(c, kind)))
@@ -271,15 +302,15 @@ class ConfigMigrationTests(unittest.TestCase):
             validate_stored_configuration(rows)
 
         with self.assertRaisesRegex(ValueError, 'newLimit_required'):
-            require_new_contract(self.store.load())
+            require_new_contract({'model_connections': {'probe': self.store.get('model_connections', 'probe')}})
         with TemporaryDirectory() as directory:
             scripts = Path(directory) / 'revisions'
             copytree(config_schema.MIGRATION_DIRECTORY, scripts)
-            (scripts / 'versions' / 'test_next.py').write_text(dedent("""\
+            (scripts / 'versions' / 'test_next.py').write_text(dedent(f"""\
                 from alembic import op
                 import sqlalchemy as sa
                 revision = '0002_test_change'
-                down_revision = '0002_media_observation'
+                down_revision = '{HEAD}'
 
                 def upgrade():
                     op.add_column('runtime_model_connection', sa.Column('migrated_limit', sa.Integer()))

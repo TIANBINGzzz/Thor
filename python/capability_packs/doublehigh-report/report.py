@@ -49,22 +49,29 @@ def template_key(params):
     return 'doublehigh-annual' if params['category'] == 'annual' else None
 
 
+def _bind_report_school(executor):
+    """预检与执行绑定同一个已授权学校，报告始终只接受可约束期间的固定查询。"""
+    _, policy, _ = executor.access(SOURCE)
+    school = policy['test_tenant_id'] or executor.context.data_tenant_id
+    if school not in policy['authorized_tenants']:
+        raise DataError('SCOPE_FORBIDDEN')
+    config = executor.config[SOURCE]
+    executor.config[SOURCE] = {**config, 'access': {**config['access'], 'tenantIds': [school]},
+                               'query': {**config.get('query', {}), 'dynamic_sql_enabled': False}}
+
+
 def bind_scope(params, worker):
-    """在模型启动前以当前业务身份核对全名，内部项目键只随本轮传给数据执行器。"""
+    """在模型启动前于本轮学校核对项目全名，内部项目键只随本轮传给数据执行器。"""
     selection = validate_input(params)
     context = DataContext.from_payload(worker)
     sources = worker['_capability_assets']['capability'].get('data', {}).get('sourceRefs', ())
     if SOURCE not in sources:
         raise DataError('SOURCE_FORBIDDEN')
     executor = Executor(context, {}, source_keys=[SOURCE])
-    school = next((r for r in executor.resolve_entities(SOURCE, DOMAIN, 'school', '')['candidates']
-                   if executor.scope(SOURCE, DOMAIN, r['scope_ref'])['tenant_id'] == context.data_tenant_id), None)
-    if school is None:
-        raise DataError('SCOPE_FORBIDDEN')
+    _bind_report_school(executor)
     project = None
     if selection['scope'] != '全校':
-        matches = executor.resolve_entities(SOURCE, DOMAIN, 'project', selection['scope'],
-                                            parent_ref=school['scope_ref'], exact=True)['candidates']
+        matches = executor.resolve_entities(SOURCE, DOMAIN, 'project', selection['scope'], exact=True)['candidates']
         if not matches:
             raise DataError('report_project_not_found')
         if len(matches) != 1:
@@ -82,13 +89,7 @@ class ReportExecutor(Executor):
         if not selection or set(source_keys) != {SOURCE}:
             raise DataError('SCOPE_FORBIDDEN')
         super().__init__(context, env, catalog, source_keys)
-        _, policy, _ = self.access(SOURCE)
-        if context.data_tenant_id not in policy['authorized_tenants']:
-            raise DataError('SCOPE_FORBIDDEN')
-        config = self.config[SOURCE]
-        # 任意 SQL 无法静态保证报告期间；固定查询继续复用数据源原有的授权和参数注入。
-        self.config[SOURCE] = {**config, 'access': {'tenantIds': ['self']},
-                               'query': {**config.get('query', {}), 'dynamic_sql_enabled': False}}
+        _bind_report_school(self)
         self.selection = selection
         self.project = selection['project_id']
         if (selection['scope'] == '全校') != (self.project is None):

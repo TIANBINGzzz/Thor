@@ -24,6 +24,32 @@ class ConfigurationAPITests(unittest.TestCase):
         headers={'Authorization':'Bearer '+encode_hs256_jwt(self.claims,'test-runtime-secret')}
         self.assertEqual(self.client.get('/internal/config/v1/capabilities',headers=headers).status_code,401)
 
+    def test_database_test_school_is_explicit_and_patch_can_switch_it_off(self):
+        from runtime.configuration import execution_entry
+        path = '/internal/config/v1/database_connections/schoolDoubleHigh'
+        def save(**fields):
+            return self.client.patch(path, headers=self.headers, json=fields)
+        def current():
+            entry = execution_entry('national-excellence-data-qa')
+            return entry['_configuration']['databases']['schoolDoubleHigh']['access']
+        enabled = save(tenant_ids=['self', 'school-b'], test_tenant_id='school-b')
+        self.assertEqual(enabled.status_code, 200, enabled.text)
+        before = current()
+        self.assertEqual(before['testTenantId'], 'school-b')
+        legacy_put = self.client.get(path, headers=self.headers).json()
+        legacy_put.pop('test_tenant_id')
+        self.assertEqual(self.client.put(path, headers=self.headers, json=legacy_put).status_code, 200)
+        self.assertEqual(current(), before)
+        for fields in ({'tenant_ids': ['self']}, {'test_tenant_id': 'self'},
+                       {'test_tenant_id': '*'}, {'test_tenant_id': 'school-c'}, {'test_tenant_id': ''}):
+            with self.subTest(fields=fields):
+                self.assertEqual(save(**fields).status_code, 400)
+                self.assertEqual(current(), before)
+        self.assertEqual(save(test_tenant_id=None).status_code, 200)
+        self.assertIsNone(current().get('testTenantId'))
+        self.assertEqual(current()['tenantIds'], ['self', 'school-b'])
+        self.assertEqual(before['testTenantId'], 'school-b')
+
     def test_save_prompt_changes_next_execution_and_hides_secrets(self):
         from runtime.configuration import execution_entry
         path='/internal/config/v1/capabilities/conversation'

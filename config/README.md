@@ -32,6 +32,8 @@ MySQL 是可编辑配置的唯一来源。启动 YAML 只保存配置库引导�
 
 数据库 `tenant_ids` 默认只允许 `self`，每轮从 Java 已认证后透传的业务 Token 解析；额外测试范围遵循 [REQ-001](../doc/specs/engineering-requirements.md#req-001业务-token-透传与按-mcp-注入)。发现连接不授予能力或数据权限，TLS 显式配置，不自动降级。业务数据库 CA/SQLite 相对路径以 config 目录为基准，配置库 CA 同样按 config 目录解析。
 
+在已授权的测试场景，向 `PATCH /internal/config/v1/database_connections/schoolDoubleHigh` 提交 `{"test_tenant_id":"<名单中已授权的测试学校 ID>"}`。从下一 Run 起，该来源的所有查询固定到这所学校，包括“只查本校”。新建及升级后的默认值为 `null`。提交 `{"test_tenant_id":null}` 恢复原选校规则；若要同时撤销额外授权，可在同一次 PATCH 将 `tenant_ids` 改为 `["self"]`。旧版 PUT 省略此字段时保留现值。
+
 能力用 `model_ref` 选择兼容 Anthropic 协议的 SDK 模型，用 `config.runtime` 设置推理参数。目录的 `thinking_modes`、`effort_options` 为支持的选项数组，null 表示尚未声明，空数组不接受显式选项。管理保存时检查已声明的范围。
 
 生图在 `settings/images` 的 `value` 中配置，例如 `{"enabled":true,"model":"qwen-image-3.0","connectionRef":"image-service"}`。地址和密钥填在所引用的模型连接，地址须支持 `/images/generations`。首装默认关闭，启用时填写模型名并选择已启用的连接。升级会按旧地址和密钥复用匹配的连接或另建一条，实际引用可在该设置中查看。

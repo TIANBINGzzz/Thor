@@ -23,7 +23,7 @@ Capability 通过 `runtime_capability_database` 关联声明数据来源及必�
 
 一个 tenantId 对应一个客户。本地部署一客户一套 Runtime、数据库和服务地址；SaaS 多个客户共用一套 Runtime，按每轮解析的 tenantId 隔离数据。同客户所有 usercode 查询同一业务数据。Run JWT 只绑定本次执行、用户、会话和文件归属，不在 配置库 固定 Runtime tenantId；数据库 self 每轮从 Java 认证后透传的业务 Token 解析，缺失或非法时拒绝访问。用户授权、业务验签和撤销仍由 Java 负责。
 
-配置库 每来源分 connection/access/query；access.tenantIds 默认仅 self。额外测试租户的环境授权和退出要求见[REQ-001](engineering-requirements.md#req-001业务-token-透传与按-mcp-注入)，生产模板仍仅 self；该范围只作用于选中数据源，不扩大 Runtime 或其他业务系统身份。表列、函数和指标范围由 Catalog 派生，不重复配置 Capability/模板清单或 selected 项目授权。项目/任务仍可作为业务筛选条件，引用仅本轮有效。TLS 默认校验 CA 与主机身份，显式 disabled 不自动降级；字段和路径基准见[配置说明](../../config/README.md)。
+配置库按来源保存 connection/access/query，`access.tenantIds` 默认仅含 `self`。配置了 `access.testTenantId` 时，问数、项目名称解析及报告查询都在 SQL 执行前绑定名单中这一所学校；缺少有效业务身份时仍拒绝查询。该设置只影响所选数据源。额外测试租户的授权和退出要求见 [REQ-001](engineering-requirements.md#req-001业务-token-透传与按-mcp-注入)。表列、函数和指标范围由 Catalog 派生。项目、任务可作为业务筛选条件，引用仅本轮有效。TLS 默认校验 CA 与主机身份，字段和路径基准见[配置说明](../../config/README.md)。
 
 ## 查询边界
 
@@ -38,7 +38,7 @@ Capability 通过 `runtime_capability_database` 关联声明数据来源及必�
 
 ## 维护与验收
 
-在 python 目录用 `python -m data_access list/validate/probe`，参数见 --help；知识校验不等于真实连接成功。配置变更后排空任务并重启，配置从 配置库 读取，无需重建镜像；当前没有数据库管理网页或连接热更新，后续管理方案不能作为已实现能力。
+在 python 目录用 `python -m data_access list/validate/probe`，参数见 --help。来源连接和选校配置经管理 API 保存后对下一 Run 生效，正在执行的 Run 沿用已取得的快照。配置库结构升级按[部署操作](../../deploy/README.md#首装升级与恢复)执行。
 
 指标登记前用只读实库及独立基准核对 SQL、输出、对象、期间和异常语义；已定义项不因空结果失去来源依据，未定义项不因工具成功而升级。原始数据留忽略目录，必要来源确认见 [来源核验](../verification/report-source-audit.md)。
 

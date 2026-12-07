@@ -98,6 +98,23 @@ class ArtifactDeliveryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.delivery.list('run_01')[0]['status'], 'unknown')
         self.assertNotIn('private-url-and-token', json.dumps(self.events))
 
+    async def test_fixed_school_filename_must_be_confirmed_by_the_file_service(self):
+        label = '【测试学校数据】'
+        name = label + '九月简报.pdf'
+        self.store.append_event('run_01', {'type': 'run.started', 'payload': {'status': 'running', 'dataScopeLabel': label}})
+        for remote, status in [(name, 'ready'), ('九月简报.pdf', 'unknown')]:
+            with self.subTest(remote=remote):
+                self.reply = lambda request: httpx.Response(200, json={'state': 200, 'success': True, 'data': {
+                    'id': 'remote_01', 'fileName': remote, 'fileSize': 5, 'fileSuffix': 'pdf', 'url': 'files/demo.pdf'}})
+                item = publish_artifact('draft.txt', name, self.work, self.spool, self.work.parent)
+                before = len(self.requests)
+                await self.delivery.accept('run_01', self.spool, item['artifactId'])
+                await self.delivery.wait('run_01')
+                self.assertEqual(len(self.requests), before + 1)
+                self.assertIn(name.encode(), self.requests[-1].content)
+                self.assertEqual(self.events[-1]['type'], 'artifact.' + status)
+                self.assertEqual(self.events[-1]['payload']['name'], name)
+
     async def test_business_failure_is_not_ready(self):
         self.reply = lambda request: httpx.Response(200, json={'state': 500, 'success': False, 'message': 'private'})
         item = self.publish()

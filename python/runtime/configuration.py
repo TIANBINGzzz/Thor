@@ -43,8 +43,11 @@ def database_document(item):
     tls = {'mode': item['tls_mode']}
     if item['tls_mode'] == 'verify_identity':
         tls.update(ca_file=item['tls_ca_file'], verify_identity=True)
+    access = {'tenantIds': copy.deepcopy(item['tenant_ids'])}
+    if item.get('test_tenant_id') is not None:
+        access['testTenantId'] = item['test_tenant_id']
     return {'connection': {**{key:item[key] for key in ('driver','host','port','database','username','password')}, 'tls':tls},
-            'access': {'tenantIds': copy.deepcopy(item['tenant_ids'])},
+            'access': access,
             'query': {'timeout_seconds':item['query_timeout_seconds'], 'max_rows':item['query_max_rows'],
                       'dynamic_sql_enabled':item['dynamic_sql_enabled']}}
 
@@ -262,8 +265,8 @@ def validate_configuration(rows):
         if item['tls_mode'] not in ('verify_identity','disabled'): invalid('tls_mode')
         if item['driver'] == 'mysql+pymysql' and item['tls_mode'] == 'verify_identity' and not item['tls_ca_file']:
             invalid('tls_ca_file','field_required')
-        try: validate_database_access({'tenantIds':item['tenant_ids']})
-        except ValueError: invalid('tenant_ids')
+        try: validate_database_access(database_document(item)['access'])
+        except ValueError as error: invalid('test_tenant_id' if str(error) == 'test_tenant_id_invalid' else 'tenant_ids')
     for item in rows['model_connections'].values():
         def invalid(field, code): raise ConfigurationError('model_connections',item['ref'],field,code)
         if not isinstance(item['parameters'],dict): invalid('parameters','object_required')

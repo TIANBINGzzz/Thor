@@ -315,6 +315,7 @@ def build_options(payload: dict[str, Any], data_services=None, artifact_sink=Non
         'chart_sink': chart_sink, 'artifact_sink': artifact_sink,
         'source_sink': source_sink, 'knowledge': deployment_section('knowledge', {}),
         'artifact_enabled': artifact_enabled, 'session_directory': session_directory,
+        'artifact_name_label': payload.get('_artifact_name_label'),
         'work_directory': work_directory, 'deliverables_directory': deliverables_directory,
         'run_id': payload.get('run_id'),
         'capability_ref': capability_ref,

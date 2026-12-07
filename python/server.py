@@ -38,7 +38,7 @@ from runtime.run_schemas import (RUN_SCHEMA_FIELDS, RunSchemaError, compile_sche
 from runtime.run_store import NO_RESULT, RunStore
 from runtime.run_queue import QueuedRun, RunQueue, RunQueueError
 from runtime.artifact_delivery import ArtifactDelivery
-from runtime.event_display import ToolCallDisplays, with_display_name
+from runtime.event_display import AnswerLabel, ToolCallDisplays, with_display_name
 from runtime.session_actor import SessionActorError, SessionManager
 from runtime.worker_pool import LOCAL_WORKER_START, WorkerPool, configure_worker_logging
 from runtime.runtime_settings import RUNTIME_SETTINGS, load_worker_pool_settings
@@ -83,6 +83,7 @@ class _WorkerCompletion:
 
 pending_terminals: dict[str, dict[str, Any] | _WorkerCompletion] = {}
 citation_streams: dict[str, CitationStream] = {}
+answer_labels: dict[str, AnswerLabel] = {}
 ARTIFACT_DELIVERY: ArtifactDelivery | None = None
 TOOL_DISPLAYS = ToolCallDisplays()
 internal_subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
@@ -536,8 +537,12 @@ async def _handle_agent_event(run_id: str, raw: dict[str, Any]) -> None:
     public = _public_internal_event(run_id, raw)
     if public is None:
         return
-    if public['type'] == 'message.delta' and (stream := citation_streams.get(run_id)):
-        text = stream.feed(public['payload']['textDelta'])
+    if public['type'] == 'message.delta':
+        text = public['payload']['textDelta']
+        if label := answer_labels.get(run_id):
+            text = label.feed(text)
+        if stream := citation_streams.get(run_id):
+            text = stream.feed(text)
         if not text:
             return
         public['payload']['textDelta'] = text
@@ -551,10 +556,12 @@ async def _handle_agent_event(run_id: str, raw: dict[str, Any]) -> None:
 
 async def _finish_run(run_id: str, event: dict[str, Any] | _WorkerCompletion) -> None:
     """等待产物上传收尾后保存并发布 Run 终态，避免覆盖已有终态。"""
-    if stream := citation_streams.get(run_id):
-        if tail := stream.finish():
-            await _publish_internal_event(run_id, _public_internal_event(run_id, {'type': 'text', 'text': tail}))
-        citation_streams.pop(run_id, None)
+    label = answer_labels.pop(run_id, None)
+    tail = label.feed('', final=True) if label else ''
+    if stream := citation_streams.pop(run_id, None):
+        tail = stream.feed(tail) + stream.finish()
+    if tail:
+        await _publish_internal_event(run_id, _public_internal_event(run_id, {'type': 'text', 'text': tail}))
     delivery = _artifact_delivery()
     if any(item['status'] in {'pending', 'uploading'} for item in delivery.list(run_id)):
         await _run_phase(run_id, {'name': 'saving_files'})
@@ -794,7 +801,7 @@ def _internal_worker_payload(
         if attachment_policy.get('allowed_extensions') and Path(file.safe_name).suffix.lower() not in attachment_policy['allowed_extensions']:
             raise ValueError('attachment_type_forbidden')
     model = resolve_model(local['capability'].get('runtime', {}), DEFAULT_MODEL)
-    from capability_packs.registry import run_binding
+    from capability_packs.registry import data_scope_output_labels, run_binding
     binding = run_binding(run_request.capability_ref)
     template_key = (binding.template_key(run_request.payload) if binding
                     else (run_request.payload or {}).get("templateKey"))
@@ -826,6 +833,7 @@ def _internal_worker_payload(
     if capability_assets is not None:
         payload['_capability_assets'] = capability_assets
     assets = prepare_capability_assets(payload)
+    payload.update(data_scope_output_labels(assets))
     # 完整管理配置只留父进程；Worker 使用 assets 内的最小逐轮配置。
     payload.pop('_execution_entry', None)
     # 执行预算使用本轮冻结的合并配置，业务输入不能覆盖且附件准备后不重读。
@@ -853,6 +861,7 @@ async def _execute_internal_run(run_request, claims, *, execution_entry=None, qu
             return await _execute_internal_run_bound(run_request, claims, execution_entry=execution_entry,
                                                      queued_run=queued_run, route=route)
     finally:
+        answer_labels.pop(run_request.run_id, None)
         RUN_EXECUTION_ENTRIES.pop(run_request.run_id, None)
 
 
@@ -928,7 +937,14 @@ async def _execute_internal_run_bound(
             queued_run.dispatch()
             timing.mark('queue_exit')
             RUN_STORE.update_status(run_id, "running")
-            await _publish_internal_event(run_id, {"runId": run_id, "type": "run.started", "payload": {"status": "running"}})
+            started = {"status": "running"}
+            answer_label = worker_payload.get('_answer_label')
+            label = answer_label or worker_payload.get('_artifact_name_label')
+            if label and label['enabled']:
+                started['dataScopeLabel'] = label['text']
+            if answer_label and _output_schema(run_id) is None:
+                answer_labels[run_id] = AnswerLabel(**answer_label)
+            await _publish_internal_event(run_id, {"runId": run_id, "type": "run.started", "payload": started})
             await _run_phase(run_id, {"name": "model_starting"})
 
         async def cleanup_client_run() -> None:

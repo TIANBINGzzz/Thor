@@ -155,6 +155,8 @@ class Executor:
 
     def _school_name(self, policy, tenant_id):
         """只提供可区分的学校标签，不向模型暴露内部租户值。"""
+        if policy['test_tenant_id'] is not None:
+            return '测试学校'
         if tenant_id == self.context.data_tenant_id:
             return '当前学校'
         return f"额外授权学校{policy['authorized_tenants'].index(tenant_id) + 1}"

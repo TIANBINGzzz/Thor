@@ -8,8 +8,9 @@ from unittest import TestCase
 
 from capability_packs.registry import run_binding
 from data_access.context import DataContext, DataError
+from data_access.executor import Executor
 from runtime.auth import encode_hs256_jwt
-from runtime.deployment_config import configuration_scope
+from runtime.deployment_config import configuration_scope, deployment_section
 from runtime.run_schemas import RunSchemaError, compile_schema, validate_value
 from runtime.template_assets import load_template
 from tests.databases.school_double_high import test_queries
@@ -35,6 +36,12 @@ class DoubleHighReportTests(TestCase):
         data.task('t')
         for event, day in [('first', '2025-09-20'), ('last', '2025-10-10 23:59:59'), ('outside', '2025-10-11')]:
             data.add('task_feedback', id_=event, project_id_='p1', task_id_='t', state_='1', date_=day, content_=event)
+        data.add('stage', tenant_id_='tenant-b', id_='s3', name_='2025年', project_id_='p3',
+                 start_time_='2025-08-01', end_time_='2025-12-31')
+        data.task('t3', tenant_id_='tenant-b', project_id_='p3', stage_id_='s3')
+        for day in ('2025-09-30 23:59:59', '2025-10-01'):
+            data.add('task_feedback', tenant_id_='tenant-b', id_=day, project_id_='p3', task_id_='t3',
+                     state_='1', date_=day, content_='测试学校月末反馈')
         self.db_path = self.root/'school.sqlite'
         with sqlite3.connect(self.db_path) as db:
             data.db.commit()
@@ -52,6 +59,31 @@ class DoubleHighReportTests(TestCase):
     def executor(self, **overrides):
         selected = REPORT.bind_scope({**self.params, **overrides}, self.worker)
         return REPORT.ReportExecutor(DataContext.from_payload(self.worker), {}, None, [SOURCE], selection=selected)
+
+    def test_fixed_school_binds_qa_project_lookup_and_report_for_the_same_login(self):
+        databases = deployment_section('databases')
+        databases[SOURCE]['access']['testTenantId'] = 'tenant-b'
+        context = DataContext.from_payload(self.worker)
+        with configuration_scope({'databases': databases}):
+            qa = Executor(context, {}, source_keys=[SOURCE])
+            schools = qa.resolve_entities(SOURCE, 'hpm', 'school', '')['candidates']
+            self.assertEqual([school['name'] for school in schools], ['测试学校'])
+            names = qa.execute_readonly_sql(SOURCE, 'hpm', 'SELECT name_ FROM t_hpm_project', {},
+                                            '核对项目目录', schools[0]['scope_ref'])['rows']
+            self.assertEqual(names, [{'name_': GROUP}])
+            report = self.executor(scope='全校')
+            projects = report.execute_query_spec(SOURCE, 'hpm', 'project_catalog', {'name_pattern': None}, report.scope_ref)
+            self.assertEqual([row['project_name'] for row in projects['rows']], [GROUP])
+            monthly = self.executor(start='2025-09-01', end='2025-09-30')
+            feedback = monthly.execute_query_spec(SOURCE, 'hpm', 'task_feedback_candidates', {}, monthly.scope_ref)
+            self.assertEqual([row['feedback_date'] for row in feedback['rows']], ['2025-09-30 23:59:59'])
+            self.assertEqual(monthly.project, 'p3')
+            with self.assertRaisesRegex(DataError, 'report_project_not_found'):
+                self.executor(scope=GROUP+'试点')
+            with self.assertRaisesRegex(DataError, 'BUSINESS_IDENTITY_REQUIRED'):
+                REPORT.bind_scope(self.params, {**self.worker, 'credentials': {}})
+        self.assertEqual(self.executor().project, 'p1')
+        self.assertEqual(qa.scope(SOURCE, 'hpm', schools[0]['scope_ref'])['tenant_id'], 'tenant-b')
 
     def test_scope_and_intersection_are_enforced_by_the_sdk_queries(self):
         ex = self.executor(scope=' '+GROUP+' ')

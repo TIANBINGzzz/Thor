@@ -676,6 +676,42 @@ class RuntimeHTTPTests(unittest.TestCase):
         self.assertNotIn('business-token', json.dumps(self.store.get_run('run-test')))
         self.assertNotIn('business-token', response.text)
 
+    def test_test_school_marker_is_public_text_only_for_the_pinned_qa_run(self):
+        from runtime.citations import stored_answer
+        ref = 'national-excellence-data-qa'
+        async def stream(payload, **kwargs):
+            yield {'type': 'text', 'text': '【测试'}
+            yield {'type': 'text', 'text': '学校数据】\n\n'}
+            yield {'type': 'text', 'text': '项目合计'}
+            yield {'type': 'text', 'text': '三项'}
+            yield {'type': 'result', 'ok': True, 'structuredResult': 3}
+        cases = [('fixture-school-b', False), (None, False), ('fixture-school-b', True)]
+        for number, (fixed, structured) in enumerate(cases):
+            rid = f'qa-marker-{number}'
+            body = {**self.body, 'runId': rid, 'capabilityRef': ref, 'input': {'text': '只查本校'},
+                    'credentials': {'platformBearer': encode_hs256_jwt({'tenantId': 'school-a'}, 'fixture')}}
+            request = AgentRunRequest.from_dict(body)
+            entry = server.load_execution_entry(ref)
+            access = entry['_configuration']['databases']['schoolDoubleHigh']['access']
+            access['tenantIds'] = ['self', 'fixture-school-b']
+            if fixed:
+                access['testTenantId'] = fixed
+            if structured:
+                entry['capability']['outputSchema'] = {'type': 'integer'}
+            self.store.create_run(rid, request=request, tenant_id='school-a', user_id='user-test')
+            with patch.object(server, 'stream_agent', stream), patch.object(server, '_runtime_mode_for_request', return_value='query'):
+                asyncio.run(server._execute_internal_run(request, {'tenant': 'school-a', 'sub': 'user-test'}, execution_entry=entry))
+            self.assertEqual(self.store.get_run(rid)['status'], 'succeeded')
+            events = self.store.events_after(rid)
+            started = next(e['payload'] for e in events if e['type'] == 'run.started')
+            self.assertEqual(started.get('dataScopeLabel'), '【测试学校数据】' if fixed else None)
+            if structured:
+                self.assertEqual(self.store.get_result(rid), 3)
+                self.assertFalse(any(e['type'] == 'message.delta' for e in events))
+            else:
+                self.assertEqual(stored_answer(self.store, rid), ('【测试学校数据】\n\n' if fixed else '') + '项目合计三项')
+            self.assertNotIn('fixture-school-b', json.dumps(events))
+
     def test_payload_reaches_query_and_client_prompt_and_binds_retry(self):
         body = {**self.body, "payload": {"reportTitle": "Annual report", "year": 2026,
                                        "sections": [{"name": "Budget", "amount": 120}]}}

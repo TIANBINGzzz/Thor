@@ -10,6 +10,28 @@ from tools.artifacts import publish_artifact, create_artifact_server
 
 
 class ArtifactToolTests(unittest.TestCase):
+    def test_test_school_file_name_is_identical_in_receipt_and_download_manifest(self):
+        from tools.artifacts import provide_tool
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work, spool = root / 'work', root / 'spool'
+            work.mkdir()
+            Document().save(work / 'brief.docx')
+            (work / 'brief.pdf').write_bytes(b'%PDF-1.7')
+            for fixed in (True, False):
+                with patch('tools.artifacts.create_sdk_mcp_server', side_effect=lambda *args, **kwargs: kwargs):
+                    _, mcp = provide_tool(SimpleNamespace(ref='artifacts'), {
+                        'artifact_enabled': True, 'session_directory': root, 'work_directory': work,
+                        'deliverables_directory': spool, 'artifact_name_label': {'text': '【测试学校数据】', 'enabled': fixed}})
+                for source, suggested in [('brief.docx', '九月简报.docx'), ('brief.pdf', '【测试学校数据】九月简报.pdf')]:
+                    reply = asyncio.run(mcp['tools'][0].handler({'source_path': source, 'file_name': suggested}))
+                    receipt = json.loads(reply['content'][0]['text'])
+                    manifest = json.loads((spool / receipt['artifactId'] / 'manifest.json').read_text(encoding='utf-8'))
+                    self.assertEqual(receipt['name'], ('【测试学校数据】' if fixed else '') + '九月简报' + Path(source).suffix)
+                    self.assertEqual(manifest['name'], receipt['name'])
+                    self.assertEqual((spool / receipt['artifactId'] / 'content').read_bytes(), (work / source).read_bytes())
+
     def test_rejects_markdown_disguised_as_word_without_publishing(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

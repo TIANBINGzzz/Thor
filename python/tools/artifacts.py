@@ -61,6 +61,7 @@ def publish_artifact(
     work_directory: str | Path,
     deliverables_directory: str | Path,
     session_directory: str | Path,
+    *, name_label: dict | None = None,
 ) -> dict[str, Any]:
     """把最终文件固化为独立 ID 的待上传快照；返回 pending，不代表远端已可下载。"""
 
@@ -74,6 +75,12 @@ def publish_artifact(
     source_roots = [work, deliverables]
     source = _source_path(source_path, source_roots)
     target_name = _safe_name(file_name)
+    if name_label:
+        label = name_label['text']
+        while target_name.startswith(label):
+            target_name = _safe_name(target_name[len(label):])
+        if name_label['enabled']:
+            target_name = label + target_name
     if not _inside(source, [work, deliverables]):
         raise ValueError("只能发布当前会话目录中的工作或交付文件")
     if not source.is_file():
@@ -122,6 +129,7 @@ def create_artifact_server(
     work_directory: str | Path,
     deliverables_directory: str | Path,
     on_published=None,
+    *, name_label: dict | None = None,
 ):
     """接收会话、工作和交付目录，返回注册 publish_file 工具的进程内 MCP 服务配置。"""
     session = _resolved(session_directory)
@@ -134,7 +142,7 @@ def create_artifact_server(
         """接收 source_path 和 file_name 工具参数，发布文件并返回 MCP 文本结果。"""
         try:
             result = await run_tool_thread(publish_artifact,
-                args.get("source_path", ""), args.get("file_name", ""), work, deliverables, session)
+                args.get("source_path", ""), args.get("file_name", ""), work, deliverables, session, name_label=name_label)
         except (ValueError, FileNotFoundError) as error:
             return {**_text_result({'error': str(error)}), 'isError': True}
         if on_published is not None:
@@ -154,5 +162,6 @@ def provide_tool(definition, context):
     if not context.get('artifact_enabled'):
         return None
     server = create_artifact_server(context['session_directory'], context['work_directory'],
-                                    context['deliverables_directory'], on_published=context.get('artifact_sink'))
+                                    context['deliverables_directory'], on_published=context.get('artifact_sink'),
+                                    name_label=context.get('artifact_name_label'))
     return definition.ref, server
