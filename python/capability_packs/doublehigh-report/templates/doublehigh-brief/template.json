@@ -1,0 +1,23 @@
+{
+  "template_key": "doublehigh-brief",
+  "name": "双高建设工作简报",
+  "version": 1,
+  "capabilities": [
+    "doublehigh-report"
+  ],
+  "assets": {
+    "docx": {
+      "file": "template.docx",
+      "sha256": "9ad03a662e221a46b502afa3a4889a852a5421e48ab5a102b8709d77f4b5e4cd"
+    },
+    "writing_guide": "writing-guide.md"
+  },
+  "data": {
+    "source_roles": {
+      "hpm": "schoolDoubleHigh"
+    }
+  },
+  "report": {
+    "file_name": "双高建设工作简报.docx"
+  }
+}

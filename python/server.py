@@ -848,6 +848,7 @@ def _internal_worker_payload(
         from runtime.deployment_config import configuration_scope
         with configuration_scope(assets['_configuration']):
             payload['_bound_report'] = binding.bind_scope(run_request.payload, payload)
+            payload['prompt'] = binding.prepare_prompt(prompt, payload)
         payload['_builtin_read_roots'] = payload['additional_directories']
     return payload
 

@@ -15,7 +15,7 @@ from sqlalchemy import Column, ForeignKeyConstraint, Integer, MetaData, UniqueCo
 from runtime.config_store import ConfigStore, TABLES, metadata
 from tests.deployment_fixtures import configuration_rows
 
-HEAD = '0003_test_school'
+HEAD = '0004_doublehigh_brief'
 
 
 class ConfigMigrationTests(unittest.TestCase):
@@ -95,6 +95,19 @@ class ConfigMigrationTests(unittest.TestCase):
         self.store.save('database_connections', 'schoolDoubleHigh', {'test_tenant_id': 'demo'}, partial=True)
         self.assertEqual(self.upgrade(self.store), HEAD)
         self.assertEqual(self.store.get('database_connections', 'schoolDoubleHigh')['test_tenant_id'], 'demo')
+
+    def test_brief_template_is_registered_only_for_the_existing_report_capability(self):
+        self.install_baseline()
+        row = configuration_rows()['capabilities']['document-writing']
+        original = {**row['config'], 'templates': ['doublehigh-annual']}
+        self.store.save('capabilities', 'doublehigh-report',
+                        {**row, 'ref': 'doublehigh-report', 'config': original})
+        other = self.store.get('capabilities', 'document-writing')['config']
+        for _ in range(2):
+            self.assertEqual(self.upgrade(self.store), HEAD)
+            self.assertEqual(self.store.get('capabilities', 'doublehigh-report')['config'],
+                             {**original, 'templates': ['doublehigh-annual', 'doublehigh-brief']})
+            self.assertEqual(self.store.get('capabilities', 'document-writing')['config'], other)
 
     def test_previous_revision_with_missing_index_cannot_be_upgraded_to_head(self):
         from alembic import command

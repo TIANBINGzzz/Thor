@@ -7,6 +7,7 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 
 from capability_packs.registry import run_binding
+from data_access.access import domain_policy
 from data_access.context import DataContext, DataError
 from data_access.executor import Executor
 from runtime.auth import encode_hs256_jwt
@@ -133,6 +134,25 @@ class DoubleHighReportTests(TestCase):
         with self.assertRaisesRegex(DataError, 'report_project_ambiguous'):
             self.executor()
 
+    def test_stage_ledger_requires_coverage_of_the_registered_stage(self):
+        def ledger(ex):
+            return ex.execute_query_spec(SOURCE, 'hpm', 'task_level_counts', {}, ex.scope_ref)
+
+        whole = self.executor(start='2025-08-01', end='2025-12-31')
+        self.assertEqual(ledger(whole)['provenance']['parameters']['year'], '2025年')
+        details = whole.execute_query_spec(SOURCE, 'hpm', 'task_responsibility_details', {'level': 3}, whole.scope_ref)
+        self.assertEqual([(r['task_name'], r['role']) for r in details['rows']], [('任务-t', None)])
+        for ex in (self.executor(), self.executor(start='2025-08-01', end='2025-12-30')):
+            with self.assertRaisesRegex(DataError, 'REPORT_PERIOD_EVIDENCE_REQUIRED'):
+                ledger(ex)
+        with self.assertRaisesRegex(DataError, 'REPORT_PERIOD_EVIDENCE_REQUIRED'):
+            whole.execute_query_spec(SOURCE, 'hpm', 'project_cycle_budget', {}, whole.scope_ref)
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("UPDATE t_hpm_project_stage SET start_time_=NULL WHERE id_='s1'")
+        db.close()
+        with self.assertRaisesRegex(DataError, 'REPORT_PERIOD_EVIDENCE_REQUIRED'):
+            ledger(self.executor(start='2025-01-01', end='2025-12-31'))
+
     def test_schema_dates_and_shared_annual_template(self):
         schema = compile_schema(json.loads((PACK/'input.schema.json').read_text(encoding='utf-8')))
         def check(params):
@@ -156,3 +176,56 @@ class DoubleHighReportTests(TestCase):
         template = load_template('doublehigh-annual','doublehigh-report',entry=entry)
         self.assertTrue(template['_docx'].is_file())
         self.assertIn('版式与标题层级',template['_documents'][0]['text'])
+
+    def test_brief_uses_level_three_for_both_performance_lists_and_department_totals(self):
+        whole = self.executor(start='2025-08-01', end='2025-12-31')
+        with sqlite3.connect(self.db_path) as db:
+            db.execute("INSERT INTO t_hpm_project_module (tenant_id_,delete_flag_,project_id_,performance_stage_flag_) VALUES ('tenant-a','0','p1','1')")
+            for level in (3, 4):
+                db.execute("INSERT INTO t_hpm_project_performance (id_,tenant_id_,delete_flag_,project_id_,stage_id_,level_,name_,progress_) VALUES (?, 'tenant-a','0','p1','s1',?, ?,100)",
+                           (str(level), level, f'指标{level}'))
+        db.close()
+        for key, extra in [('performance_indicator_details', {'completion_filter':'all','detail_view':'with_assignments'}),
+                           ('performance_indicator_summary', {})]:
+            page = whole.execute_query_spec(SOURCE, 'hpm', key, dict(extra, level=None), whole.scope_ref)
+            self.assertEqual(page['provenance']['parameters']['level'], 3)
+            if key == 'performance_indicator_details':
+                self.assertEqual({row['performance_name'] for row in page['rows']}, {'指标3'})
+            else:
+                self.assertEqual(page['rows'][0]['performance_count'], 1)
+            with self.assertRaisesRegex(DataError, 'REPORT_PERFORMANCE_LEVEL_REQUIRED'):
+                whole.execute_query_spec(SOURCE, 'hpm', key, dict(extra, level=4), whole.scope_ref)
+        with self.assertRaisesRegex(DataError, 'REPORT_PERIOD_EVIDENCE_REQUIRED'):
+            whole.execute_query_spec(SOURCE, 'hpm', 'performance_stage_summary', {}, whole.scope_ref)
+
+    def test_budget_name_lists_only_extend_the_registered_query(self):
+        executor = self.executor(start='2025-08-01', end='2025-12-31')
+        policy = executor.access(SOURCE)[1]
+        names = {'GROUP_CONCAT', 'JSON_QUOTE'}
+        self.assertTrue(names <= set(domain_policy(policy, 'hpm', 'fund_level2_details')['functions']))
+        self.assertTrue(names.isdisjoint(domain_policy(policy, 'hpm')['functions']))
+        self.assertTrue(names.isdisjoint(domain_policy(policy, 'hpm', 'fund_totals')['functions']))
+
+    def test_brief_stages_the_selected_editable_template_in_the_run(self):
+        from docx import Document
+        key = REPORT.template_key(self.params)
+        entry = {'_directory':str(PACK), 'templates':[key], 'data':{'sourceRefs':[SOURCE]}}
+        template = load_template(key, 'doublehigh-report', entry=entry)
+        payload = {'_template_key':key, '_capability_assets':{'capability':entry,'template_revision':template['_revision']},
+                   '_bound_report':REPORT.validate_input(self.params, today=date(2025, 10, 7)),
+                   'work_directory':str(self.root)}
+        prompt = REPORT.prepare_prompt('生成简报', payload)
+        self.assertIn(json.dumps({'date':'2025年10月7日','scopeTitle':f'（{GROUP}）'}, ensure_ascii=False), prompt)
+        school = {**payload, '_bound_report':{**payload['_bound_report'], 'scope':'全校'}}
+        self.assertIn('"scopeTitle": ""', REPORT.prepare_prompt('全校简报', school))
+        staged, = self.root.glob('references/*/*/template.docx')
+        self.assertIn(str(staged), prompt)
+        self.assertEqual(staged.read_bytes(), template['_docx'].read_bytes())
+        document = Document(staged)
+        self.assertEqual(document.paragraphs[0].text, '{{schoolName}}“双高”建设工作简报\n{{scopeTitle}}')
+        self.assertEqual(document.paragraphs[1].text, '{{date}}')
+        self.assertEqual(len(document.tables), 11)
+        for n in (3, 4, 7):
+            self.assertTrue({'负责人','负责部门'} <= {c.text for c in document.tables[n-1].rows[0].cells})
+        self.assertEqual([row.cells[0].text for row in document.tables[5].rows[1:]], ['省级财政','企业','自筹','所列三类小计'])
+        self.assertEqual(REPORT.prepare_prompt('年报', {'_template_key':'doublehigh-annual'}), '年报')

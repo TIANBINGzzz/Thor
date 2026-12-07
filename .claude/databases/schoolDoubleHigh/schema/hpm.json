@@ -295,6 +295,9 @@
     "LAST_DAY",
     "REGEXP_LIKE"
   ],
+  "fixed_query_functions": {
+    "fund_level2_details": ["GROUP_CONCAT", "JSON_QUOTE"]
+  },
   "internal_columns": [
     "tenant_id_",
     "catalog_id_",

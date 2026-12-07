@@ -469,7 +469,7 @@ metrics:
     - 国双高模式按任务自身 high_flag_=1；单项目模式不筛此标记，纯任务不由项目标记反向过滤
     - 当前库中所选阶段的当前进度；不是历史截止日快照
     - 按名称定位单个部门时须唯一命中主部门键且名称无冲突；不能用 LIMIT 1 选首条
-    - 年度三级任务明细按task_tree定位任务，绑定同项目的任务引用后逐任务列示所有主部门；无关联则部门留空。负责人由task_members绑定同任务与member_type=0查询。
+    - 单项核对可绑定任务引用查主部门，负责人由task_members绑定同任务与member_type=0核对。整份阶段明细使用task_responsibility_details。
     parameter_schema: *id001
 - id: task_department_metrics
   name: 牵头部门任务统计与排名
@@ -602,7 +602,7 @@ metrics:
     parameter_schema: *id001
 - id: task_feedback_candidates
   name: 报告期已审核任务反馈材料
-  description: 按任务业务阶段及反馈 date_ 取已审核事实材料；不自动把多次反馈相加。
+  description: 按阶段及业务日期取已审核任务反馈，直接返回任务编码、层级、反馈日期和本次实填进度，可据此选取期间任务明细。
   parameters:
   - end_date
   - project_id
@@ -615,7 +615,8 @@ metrics:
     SELECT tf.id_ AS feedback_id, t.project_id_ AS project_id, t.id_ AS task_id,
            t.name_ AS task_name, tf.date_ AS feedback_date, tf.create_time_ AS submitted_at,
            tf.content_ AS content, tf.complete_value_ AS complete_value, tf.unit_name_ AS unit_name, tf.progress_ AS progress, tf.complete_progress_ AS complete_progress,
-           CASE WHEN tf.attachment_ IS NOT NULL AND tf.attachment_ <> '' AND tf.attachment_ <> '[]' THEN 1 ELSE 0 END AS has_attachment
+           CASE WHEN tf.attachment_ IS NOT NULL AND tf.attachment_ <> '' AND tf.attachment_ <> '[]' THEN 1 ELSE 0 END AS has_attachment,
+           t.code_ AS task_code, t.level_ AS task_level
     FROM t_hpm_project_task t
     JOIN t_hpm_project_task_feedback tf ON tf.tenant_id_ = :tenant_id
       AND tf.tenant_id_ = t.tenant_id_ AND tf.project_id_ = t.project_id_ AND tf.task_id_ = t.id_
@@ -686,6 +687,8 @@ metrics:
     description: 是否有候选附件
     type: integer
     nullable: false
+  - {name: task_code, description: 对应任务的登记编码，与名称和层级一起辨认同名任务, type: string, nullable: true}
+  - {name: task_level, description: 本条反馈所对应任务的登记层级, type: integer, nullable: true}
   validation:
     requires_queries: *task_stage_dependencies
     checks: *task_stage_checks
@@ -695,6 +698,7 @@ metrics:
     - 建设事实
     - 历史建设反馈
     - 报告期已审核任务反馈材料
+    - 期间任务进度明细
     rules:
     - scope_mode=national沿用国双高口径；project仅统计已授权单项目，不按国双高标记排除其记录，不扩大授权或合并不同项目。
     - 日期窗口是 date_，阶段年度是 Stage.name_，二者同时满足；不能把 create_time_ 当业务年度
@@ -1072,6 +1076,56 @@ metrics:
     rules:
     - 统计差异不否定数据源；不据项目标记排除任务
     - 各诊断计数不超过 task_count；诊断类别可能重叠，不能相加当异常总数
+- id: task_responsibility_details
+  name: 阶段任务完成进度、负责人及负责部门明细
+  description: 按唯一项目、实际年度和层级一次列出任务及全部直接责任关系。零进度、未填进度、无人负责和无主部门均保留；同一结果可用于任务清单和实填零进度清单。
+  parameters: [project_id, year, level, scope_mode]
+  grain: stage_task_assignment
+  sql: |
+    WITH tasks AS (
+      SELECT RANK() OVER (ORDER BY t.code_,t.id_) AS item_no, t.tenant_id_, t.project_id_, t.id_,
+             t.name_, t.code_, t.progress_
+      FROM t_hpm_project_task t
+      JOIN t_hpm_project_stage s ON s.tenant_id_=t.tenant_id_ AND s.project_id_=t.project_id_
+        AND s.id_=t.stage_id_ AND s.delete_flag_='0' AND s.name_=:year
+      WHERE t.tenant_id_=:tenant_id AND t.project_id_=:project_id AND t.level_=:level
+        AND t.delete_flag_='0' AND (:scope_mode='project' OR t.high_flag_='1')
+    ), assignments AS (
+      SELECT t.item_no, 'leader' AS role_kind,
+             CASE WHEN COUNT(DISTINCT NULLIF(TRIM(m.user_name_),''))=1 THEN MAX(NULLIF(TRIM(m.user_name_),'')) END AS display_name
+      FROM tasks t JOIN t_hpm_project_task_member m ON m.tenant_id_=t.tenant_id_ AND m.project_id_=t.project_id_
+        AND m.task_id_=t.id_ AND m.type_='0' AND m.delete_flag_='0'
+      WHERE NULLIF(TRIM(m.user_id_),'') IS NOT NULL GROUP BY t.item_no, m.user_id_
+      UNION ALL
+      SELECT t.item_no, 'department',
+             CASE WHEN COUNT(DISTINCT NULLIF(TRIM(o.main_org_name_),''))=1 THEN MAX(NULLIF(TRIM(o.main_org_name_),'')) END
+      FROM tasks t JOIN t_hpm_project_task_org o ON o.tenant_id_=t.tenant_id_ AND o.project_id_=t.project_id_ AND o.task_id_=t.id_
+      WHERE NULLIF(TRIM(o.main_org_id_),'') IS NOT NULL GROUP BY t.item_no, o.main_org_id_
+    )
+    SELECT t.item_no, t.code_ AS task_code, t.name_ AS task_name, t.progress_ AS current_progress,
+           a.role_kind AS role, a.display_name, COUNT(a.role_kind) OVER () AS assignment_count
+    FROM tasks t LEFT JOIN assignments a ON a.item_no=t.item_no
+    ORDER BY CASE WHEN a.item_no IS NULL THEN 1 ELSE 0 END, t.item_no, a.role_kind, a.display_name
+  output:
+  - {name: item_no, description: 本结果内的任务序号，合并责任关系时按此序号而非编码或名称, type: integer, nullable: false}
+  - {name: task_code, description: 任务业务编码, type: string, nullable: true}
+  - {name: task_name, description: 任务名称, type: string, nullable: true}
+  - {name: current_progress, description: 所选阶段目前登记的进度，未填保留空, type: number, nullable: true, unit: '%'}
+  - {name: role, description: leader 为负责人，department 为主部门，无责任关系为空, type: string, nullable: true}
+  - {name: display_name, description: 该角色的登记名称；名称缺填或同一对象多名时为空, type: string, nullable: true}
+  - {name: assignment_count, description: 全结果已登记的任务与负责人或主部门关系总条数，各行重复此值；不含未分工的占位行, type: integer, nullable: false}
+  validation:
+    required_values: [year, level]
+    requires_queries: *task_stage_dependencies
+    checks: *task_stage_checks
+    aliases: [三级任务责任明细, 零进度任务负责人和负责部门, 任务责任清单]
+    rules:
+    - 无分工任务仍返回一行。结果行数不是分工条数；分工关系总数取一次assignment_count，覆盖任务数按有相应role的item_no去重。各角色按关系键去重，名称缺失不推断人员所属部门。
+    - 表格中的任务编号和登记名称原样配对，保留疑似错字、标点和测试字样；需要核对的问题在正文说明。同一任务有多项分工时按关系行保留完整名称。
+    - 此为现存阶段台账。实填零进度仅取current_progress=0，缺填不并入。若只列代表项可取有责任登记的任务并注明节选；全量统计使用汇总指标。
+    parameter_schema:
+      properties: {project_id: {type: string, minLength: 1}}
+      required: [project_id]
 - id: task_tree
   name: 项目年度任务层级目录
   description: 获取指定项目年度任务的父子关系、编码、名称及当前值，用于任务定位和下属任务范围划分；任务名称随建设周期变化。

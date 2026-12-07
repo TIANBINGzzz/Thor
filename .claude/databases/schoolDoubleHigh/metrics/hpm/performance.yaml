@@ -564,6 +564,7 @@ metrics:
     - scope_mode=national沿用国双高口径；project仅统计已授权单项目，不按国双高标记排除其记录，不扩大授权或合并不同项目。
     - 同一版本目标与完成值成对使用；未启用阶段绩效不存在年度目标，year前缀不能证明年度；跨版本累计值不能相加
     - start/end 仅过滤 create_time_；历史适用版本需明确业务年度和审核生效规则，未确定时不回填
+    - 反馈记录数与指标名册数分属两种统计对象。期间无反馈不能据以认定期末指标数为零，缺历史名册时指标分母及达标率均未知。
     - 附件交由 File Broker 授权，不能输出原始 attachment_ 地址
     - 最新反馈使用performance_latest_feedback按项目和指标分别选取；本查询保留全部版本供核对，不代表年度历史快照
     requires_queries:
@@ -844,7 +845,7 @@ metrics:
       required: [project_id]
 - id: performance_indicator_summary
   name: 同范围绩效指标总计和主部门完成情况
-  description: 在同一项目、模块、阶段和具体指标层级内，按清单的进度判定返回项目总计及各主部门的指标数、已完成数、未完成数、未填数、平均进度与按条数完成率。
+  description: 按同一项目、模块、阶段和层级统计项目与主部门的完成情况，列出进度未填数，以及未完成指标中目标值和完成值均缺填的数量。
   parameters: [project_id, scope_mode, year, level]
   grain: project_period_total_or_main_department
   sql: |
@@ -860,22 +861,25 @@ metrics:
       HAVING COUNT(*)=1 AND ((MIN(m.performance_stage_flag_)='0' AND :year IS NULL)
         OR (MIN(m.performance_stage_flag_)='1' AND COUNT(s.id_)=1))
     ), indicators AS (
-      SELECT rp.project_id, rp.stage_id, perf.id_ AS performance_id, perf.progress_ AS progress
+      SELECT rp.project_id, rp.stage_id, perf.id_ AS performance_id, perf.progress_ AS progress,
+             CASE WHEN (perf.progress_<100 OR perf.progress_ IS NULL)
+                    AND NULLIF(TRIM(perf.target_value_),'') IS NULL AND NULLIF(TRIM(perf.finish_value_),'') IS NULL
+                  THEN 1 ELSE 0 END AS missing_both_unreached
       FROM report_period rp
       JOIN t_hpm_project_performance perf ON perf.tenant_id_=:tenant_id AND perf.project_id_=rp.project_id
         AND (perf.stage_id_=rp.stage_id OR (rp.stage_id IS NULL AND NULLIF(TRIM(perf.stage_id_),'') IS NULL))
       WHERE perf.delete_flag_='0' AND perf.level_>=3 AND (:level IS NULL OR perf.level_=:level)
     ), groups_by_indicator AS (
-      SELECT rp.project_id, rp.stage_id, i.performance_id, i.progress,
+      SELECT rp.project_id, rp.stage_id, i.performance_id, i.progress, i.missing_both_unreached,
              NULL AS department_id, NULL AS department_name, 0 AS name_variants
       FROM report_period rp LEFT JOIN indicators i ON i.project_id=rp.project_id
       UNION ALL
-      SELECT i.project_id, i.stage_id, i.performance_id, i.progress,
+      SELECT i.project_id, i.stage_id, i.performance_id, i.progress, i.missing_both_unreached,
              o.main_org_id_, MAX(NULLIF(TRIM(o.main_org_name_),'')), COUNT(DISTINCT NULLIF(TRIM(o.main_org_name_),''))
       FROM indicators i JOIN t_hpm_project_performance_org o ON o.tenant_id_=:tenant_id
         AND o.project_id_=i.project_id AND o.performance_id_=i.performance_id
       WHERE TRIM(o.main_org_id_)<>''
-      GROUP BY i.project_id, i.stage_id, i.performance_id, i.progress, o.main_org_id_
+      GROUP BY i.project_id, i.stage_id, i.performance_id, i.progress, i.missing_both_unreached, o.main_org_id_
     )
     SELECT g.project_id, CASE WHEN g.stage_id IS NULL THEN 'unstaged' ELSE 'stage' END AS period_type,
            :year AS stage_name, CASE WHEN g.department_id IS NULL THEN 'project' ELSE 'main_department' END AS group_kind,
@@ -886,7 +890,8 @@ metrics:
            COUNT(g.performance_id)-COUNT(CASE WHEN g.progress>=100 THEN 1 END) AS not_reached_count,
            COUNT(g.performance_id)-COUNT(g.progress) AS missing_progress_count,
            ROUND(AVG(CASE WHEN g.performance_id IS NOT NULL THEN COALESCE(g.progress,0) END),2) AS avg_progress,
-           ROUND(100.0*COUNT(CASE WHEN g.progress>=100 THEN 1 END)/NULLIF(COUNT(g.performance_id),0),2) AS reached_rate
+           ROUND(100.0*COUNT(CASE WHEN g.progress>=100 THEN 1 END)/NULLIF(COUNT(g.performance_id),0),2) AS reached_rate,
+           COUNT(CASE WHEN g.missing_both_unreached=1 THEN 1 END) AS not_reached_missing_both_values_count
     FROM groups_by_indicator g
     GROUP BY g.project_id, g.stage_id, g.department_id
     ORDER BY CASE WHEN g.department_id IS NULL THEN 0 ELSE 1 END, department_name, g.department_id
@@ -904,6 +909,7 @@ metrics:
   - {name: missing_progress_count, description: 未完成指标中进度未填报的数量, type: integer, nullable: false, unit: 条}
   - {name: avg_progress, description: 当前进度均值，未填按 0 计，无指标为空, type: number, nullable: true, unit: '%'}
   - {name: reached_rate, description: 已完成指标占本行指标数的百分比，无指标为空, type: number, nullable: true, unit: '%'}
+  - {name: not_reached_missing_both_values_count, description: 未完成指标中目标和完成原值均为 NULL 或去空格后为空的项数。实填零和定性文字均为有值, type: integer, nullable: false, unit: 条}
   validation:
     aliases: [三级绩效指标总体完成情况, 绩效指标主部门完成汇总, 已完成绩效数为零的部门]
     rules:

@@ -2,6 +2,7 @@
 
 from calendar import monthrange
 from datetime import date, datetime, timedelta, timezone
+import json
 import re
 
 from data_access.context import DataContext, DataError
@@ -13,6 +14,13 @@ SOURCE = 'schoolDoubleHigh'
 DOMAIN = 'hpm'
 DAY = timedelta(days=1)
 BEIJING = timezone(timedelta(hours=8))
+# 已核验按实际阶段取数的现存台账。整周期诊断与多层级绩效汇总不能冒充简报三级指标。
+STAGE_LEDGER_QUERIES = {
+    'task_level_counts', 'task_progress_summary', 'first_task_point_completion',
+    'task_responsibility_details', 'task_department_metrics',
+    'fund_totals', 'fund_level2_listed_sources', 'fund_level2_details', 'fund_level2_department_amounts',
+    'performance_indicator_details', 'performance_indicator_summary',
+}
 
 
 def validate_input(params, today=None):
@@ -46,7 +54,27 @@ def validate_input(params, today=None):
 
 
 def template_key(params):
-    return 'doublehigh-annual' if params['category'] == 'annual' else None
+    return 'doublehigh-annual' if params['category'] == 'annual' else 'doublehigh-brief'
+
+
+def prepare_prompt(prompt, payload):
+    """将本轮简报底稿作为可直接使用的文件交给模型，避免它另起空白稿。"""
+    if payload['_template_key'] != 'doublehigh-brief':
+        return prompt
+    from runtime.template_assets import load_template, stage_template
+    assets = payload['_capability_assets']
+    template = load_template('doublehigh-brief', 'doublehigh-report', entry=assets['capability'])
+    if template['_revision'] != assets['template_revision']:
+        raise DataError('TEMPLATE_MISMATCH')
+    directory = payload['work_directory']
+    source = stage_template(template, directory)
+    guide = template['_documents'][0]['text']
+    selection = payload['_bound_report']
+    end = date.fromisoformat(selection['effectiveEnd'])
+    cover = {'date': f'{end.year}年{end.month}月{end.day}日',
+             'scopeTitle': '' if selection['scope'] == '全校' else f"（{selection['scope']}）"}
+    return (f'{prompt}\n\n本轮简报已准备好可填写的 Word 底稿：{source}\n成稿工作目录：{directory}\n{guide}'
+            f'\n合并封面时直接使用本轮已核定的字段值：{json.dumps(cover, ensure_ascii=False)}')
 
 
 def _bind_report_school(executor):
@@ -162,19 +190,30 @@ class ReportExecutor(Executor):
             if args.get('scope_mode') not in (None, 'project'):
                 raise DataError('REPORT_PROJECT_SCOPE_REQUIRED')
             args['scope_mode'] = 'project'
+        if spec['id'] == 'performance_module_status':
+            return args  # 开关只解释绩效归属，不含跨期间的业绩。
         has_window = 'start_date' in fields
-        if self.selection['category'] == 'stage' and not (entity_lookup or has_window or 'month_start' in fields or 'as_of_date' in fields):
-            raise DataError('REPORT_PERIOD_EVIDENCE_REQUIRED')
         annual = self.selection['category'] == 'annual'
+        ledger = not (annual or entity_lookup or has_window or 'month_start' in fields or 'as_of_date' in fields)
+        if ledger and spec['id'] not in STAGE_LEDGER_QUERIES:
+            raise DataError('REPORT_PERIOD_EVIDENCE_REQUIRED')
+        if ledger and spec['id'] in {'performance_indicator_details', 'performance_indicator_summary'}:
+            if args.get('level') not in (None, 3):
+                raise DataError('REPORT_PERFORMANCE_LEVEL_REQUIRED')
+            args['level'] = 3
         if 'year' in fields or (has_window and annual):
             catalog = self.catalog.spec(source_key, domain, 'stage_catalog')
             requested_year = args.get('year')
             stages, complete = super()._fixed_rows(source_key, domain, catalog, {'year': None if annual else requested_year},
                                                     project, {}, db, set(), tenant_id)
-            windows = [(row['stage_name'], window) for row in stages if (window := self.stage_window(row))]
+            windows = [(row, window) for row in stages if (window := self.stage_window(row))]
             if not complete or len(windows) != 1:
                 raise DataError('REPORT_STAGE_NOT_UNIQUE')
-            actual_year, (first, last) = windows[0]
+            stage, (first, last) = windows[0]
+            actual_year = stage['stage_name']
+            # 整段台账只用于完整覆盖已登记起止日的阶段，未结阶段或缺日期不能按全年推断。
+            if ledger and (str(stage['start_time'])[:10], str(stage['end_time'])[:10]) != (first.isoformat(), last.isoformat()):
+                raise DataError('REPORT_PERIOD_EVIDENCE_REQUIRED')
             if requested_year is not None and actual_year != requested_year:
                 raise DataError('REPORT_STAGE_NOT_UNIQUE')
             if 'year' in fields:

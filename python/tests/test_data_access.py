@@ -17,6 +17,7 @@ from runtime.data_services import RunServices
 from runtime import deployment_config
 from runtime.auth import encode_hs256_jwt
 from data_access.sql_policy import validate_sql
+from data_access.access import domain_policy
 from runtime.template_assets import load_template
 from runtime.config import worker_environment, isolated_sdk_environment, data_source_keys
 
@@ -513,11 +514,14 @@ class RegisteredAssetsTests(unittest.TestCase):
 
     def test_all_defined_queries_pass_ast_policy(self):
         catalog=Catalog()
-        policy=catalog.schema('schoolDoubleHigh','hpm')
-        for entry in catalog.domain('schoolDoubleHigh','hpm')[1]['queries']:
+        entries=catalog.domain('schoolDoubleHigh','hpm')[1]['queries']
+        domain={**catalog.schema('schoolDoubleHigh','hpm'), 'queries':[entry['id'] for entry in entries]}
+        for entry in entries:
             spec=catalog.spec('schoolDoubleHigh','hpm',entry['id'])
             if spec['status']=='defined':
-                with self.subTest(query=spec['id']): validate_sql(catalog.sql('schoolDoubleHigh','hpm',spec),policy)
+                with self.subTest(query=spec['id']):
+                    policy=domain_policy({'domains':{'hpm':domain}}, 'hpm', spec['id'])
+                    validate_sql(catalog.sql('schoolDoubleHigh','hpm',spec),policy)
 
     def test_template_context_does_not_require_map_or_plan(self):
         template=load_template('szpt-midterm','document-writing')

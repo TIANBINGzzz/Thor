@@ -572,6 +572,13 @@ metrics:
         AND o.task_id_=i.task_id
       WHERE NULLIF(TRIM(o.main_org_id_), '') IS NOT NULL
       GROUP BY i.item_no, o.main_org_id_
+    ), role_lists AS (
+      SELECT item_no, row_kind, COUNT(*) AS role_count,
+             CASE WHEN LENGTH(GROUP_CONCAT(quoted_name))=SUM(LENGTH(quoted_name))+COUNT(*)-1
+                  THEN CONCAT('[',GROUP_CONCAT(quoted_name),']') END AS names_json
+      FROM (SELECT item_no, row_kind, COALESCE(JSON_QUOTE(responsibility_name),'null') AS quoted_name
+            FROM entries WHERE row_kind IN ('leader','department')) names
+      GROUP BY item_no, row_kind
     )
     SELECT i.item_no, e.row_kind, i.project_name, i.parent_matched, i.parent_fund_code, i.parent_fund_name,
            i.fund_code, i.fund_name,
@@ -579,8 +586,13 @@ metrics:
            CASE WHEN e.row_kind='amount' THEN i.arrival_amount END AS arrival_amount,
            CASE WHEN e.row_kind='amount' THEN i.execute_amount END AS execute_amount,
            CASE WHEN e.row_kind='amount' THEN ROUND(100.0*i.execute_amount/NULLIF(i.budget_amount,0),2) END AS budget_execution_rate,
-           e.responsibility_name
+           e.responsibility_name,
+           COALESCE(leaders.role_count,0) AS leader_count, COALESCE(depts.role_count,0) AS department_count,
+           CASE WHEN e.row_kind='amount' THEN leaders.names_json END AS leader_names_json,
+           CASE WHEN e.row_kind='amount' THEN depts.names_json END AS department_names_json
     FROM items i JOIN entries e ON e.item_no=i.item_no
+    LEFT JOIN role_lists leaders ON leaders.item_no=i.item_no AND leaders.row_kind='leader'
+    LEFT JOIN role_lists depts ON depts.item_no=i.item_no AND depts.row_kind='department'
     WHERE (SELECT MAX(match_count) FROM stage_scope)=1
     ORDER BY i.item_no, CASE e.row_kind WHEN 'amount' THEN 0 WHEN 'leader' THEN 1 ELSE 2 END, e.responsibility_name
   output:
@@ -597,12 +609,17 @@ metrics:
   - {name: execute_amount, description: 当前登记执行，仅金额行, type: number, nullable: true, unit: 万元}
   - {name: budget_execution_rate, description: 已填执行/非零已填预算，仅金额行, type: number, nullable: true, unit: '%'}
   - {name: responsibility_name, description: 责任关系行的姓名或部门名；缺失或同一对象名称冲突时为空, type: string, nullable: true}
+  - {name: leader_count, description: 本二级预算节点登记的去重直接负责人数，同一节点各行相同, type: integer, nullable: false}
+  - {name: department_count, description: 本二级预算节点登记的去重主部门数，同一节点各行相同；含顿号的单个部门名称仍计一个, type: integer, nullable: false}
+  - {name: leader_names_json, description: 金额行中全部负责人登记名称的JSON数组文本；无关系或聚合超长为空，数组内空名称保留null, type: string, nullable: true}
+  - {name: department_names_json, description: 金额行中全部主部门登记名称的JSON数组文本；每项为一个部门，无关系或聚合超长为空, type: string, nullable: true}
   validation:
     required_values: [year]
     aliases: [二级预算明细, 二级预算执行情况, 资金明细负责人]
     rules:
     - *fund_unique_stage
     - 每个item_no的amount行计一次，负责人和主部门各按其关系键去重，只有有效任务的直接关联可以归属。责任行不承载金额。
+    - 明细表直接使用同一金额行的两份名称数组，逐项照录，并与leader_count和department_count核对。名称内部的顿号不分隔部门。名称数组因长度受限无法完整返回时保持空值，按同序号的责任行逐项核对，不输出截断名单。
     - 复核按一级归类的明细时仅取parent_matched=1，另列未匹配数量及影响；父节点名称取资金树，不以任务名称替代。二级合计不得与一级年度总额相加。
     - 当前登记值不能回填历史截止日；未填金额保留空，零预算时执行率为空。
     parameter_schema: *id001

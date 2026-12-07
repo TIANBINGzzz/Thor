@@ -31,7 +31,7 @@ parameters:
 metrics:
 - id: project_catalog
   name: 授权项目目录
-  description: 解析授权范围内所有有效项目，返回级别与国双高标记；目录可见不代表纳入国双高统计，不将同名项目合并。
+  description: 返回授权范围内各有效项目的登记级别、双高标记和同一标记的项目数，用于核对全校简报的纳入范围。
   parameters:
   - name_pattern
   - project_id
@@ -39,7 +39,11 @@ metrics:
   sql: |
     SELECT p.id_ AS project_id, p.name_ AS project_name, p.start_time_ AS start_time,
            p.end_time_ AS end_time, p.level_name_ AS level_name, p.progress_ AS current_progress,
-           p.high_flag_ AS national_flag
+           p.high_flag_ AS national_flag,
+           CASE WHEN p.high_flag_='1' THEN '已登记国双高' WHEN p.high_flag_='0' THEN '无国双高标记'
+                WHEN NULLIF(TRIM(p.high_flag_),'') IS NULL THEN '类别未填'
+                ELSE '其他已登记类别' END AS mark_label,
+           COUNT(*) OVER (PARTITION BY p.high_flag_) AS same_mark_count
     FROM t_hpm_project p
     WHERE p.tenant_id_ = :tenant_id AND p.delete_flag_ = '0'
       AND (:project_id IS NULL OR p.id_ = :project_id)
@@ -76,6 +80,8 @@ metrics:
     description: 国双高标记，1为国双高；0不等于未授权，具体级别参考level_name
     type: string
     nullable: true
+  - {name: mark_label, description: 目录中可核实的标记类别，其他已登记类别的具体含义须结合正式认定依据, type: string, nullable: false}
+  - {name: same_mark_count, description: 本次筛选范围内原始标记相同的有效项目数，同标记各行重复此数, type: integer, nullable: false}
   validation:
     aliases:
     - 专业群
@@ -85,6 +91,7 @@ metrics:
     rules:
     - 名称解析必须唯一；0 条不放宽条件，多条消歧；项目主键仅内部使用
     - 目录可返回多个授权项目；用于单一项目取数前必须唯一定位，项目名称不能为空
+    - 同一原始标记的数量取一次。无国双高标记项目另列，只有另有正式认定依据才纳入相关类别。其他已登记类别待核时不得将无标记项目计入该组。
 - id: project_leaders
   name: 项目负责人名单
   description: 按项目+人员去重取得角色0负责人，仅明确询问且获准时用于报告。

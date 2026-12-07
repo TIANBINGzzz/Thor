@@ -1,4 +1,5 @@
 """用合成项目核验年度资金的层级、来源、归属和缺失值。"""
+import json
 import unittest
 
 from . import test_queries
@@ -84,7 +85,7 @@ class AnnualFundQueriesTests(unittest.TestCase):
         for user, name, role in [('a', '甲', '0'), ('a', '甲', '0'), ('b', '乙', '0'), ('c', '丙', '1')]:
             self.data.add('task_member', project_id_='p1', task_id_='task', user_id_=user,
                           user_name_=name, type_=role)
-        for department, name in [('a', '一部'), ('a', '一部'), ('b', '二部')]:
+        for department, name in [('a', '一部、档案室'), ('a', '一部、档案室'), ('b', '二部')]:
             self.data.add('task_org', project_id_='p1', task_id_='task',
                           main_org_id_=department, main_org_name_=name)
 
@@ -96,9 +97,14 @@ class AnnualFundQueriesTests(unittest.TestCase):
         self.assertEqual((amount['parent_fund_name'], amount['parent_matched'], amount['budget_amount'],
                           amount['execute_amount'], amount['budget_execution_rate']), ('一级预算', 1, 100, 30, 30))
         self.assertCountEqual([(r['row_kind'], r['responsibility_name']) for r in child if r is not amount],
-                              [('leader', '甲'), ('leader', '乙'), ('department', '一部'), ('department', '二部')])
+                              [('leader', '甲'), ('leader', '乙'), ('department', '一部、档案室'), ('department', '二部')])
+        self.assertEqual({(r['leader_count'], r['department_count']) for r in child}, {(2, 2)})
+        self.assertCountEqual(json.loads(amount['leader_names_json']), ['甲', '乙'])
+        self.assertCountEqual(json.loads(amount['department_names_json']), ['一部、档案室', '二部'])
         self.assertTrue(all(r['budget_amount'] is None for r in child if r is not amount))
         orphan, = [r for r in rows if r['fund_name'] == '待核归类']
+        self.assertEqual((orphan['leader_count'], orphan['department_count']), (0, 0))
+        self.assertIsNone(orphan['department_names_json'])
         self.assertEqual((orphan['parent_matched'], orphan['parent_fund_name'],
                           orphan['execute_amount'], orphan['budget_execution_rate']), (0, None, 0, None))
 

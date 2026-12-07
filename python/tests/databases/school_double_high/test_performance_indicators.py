@@ -61,6 +61,21 @@ class PerformanceIndicatorTests(unittest.TestCase):
                           for r in self.details('reached', level=None)],
                          [('done', '质量指标'), ('fourth', '质量指标')])
 
+    def test_unreached_indicators_with_both_values_missing_are_counted_once_per_scope(self):
+        for key, progress, target, finish in (
+            ('blank', 0, '  ', None), ('unknown', None, None, ''),
+            ('qualitative', 20, '建设中', None), ('zero', 0, None, '0'),
+            ('reached', 100, None, None),
+        ):
+            self.data.perf(key, progress_=progress, target_value_=target, finish_value_=finish)
+        for key, department in [('blank', '甲'), ('blank', '甲'), ('blank', '乙'), ('zero', '乙')]:
+            self.data.add('performance_org', project_id_='p1', performance_id_=key,
+                          main_org_id_=department, main_org_name_=department)
+        rows = self.summary()
+        self.assertEqual([(r['department_name'], r['not_reached_count'],
+                           r.get('not_reached_missing_both_values_count')) for r in rows],
+                         [(None, 4, 2), ('乙', 2, 1), ('甲', 1, 1)])
+
     def test_assignments_keep_real_people_and_main_departments_without_a_product(self):
         self.data.perf('assigned', code_='A')
         self.data.perf('unassigned', code_='A')

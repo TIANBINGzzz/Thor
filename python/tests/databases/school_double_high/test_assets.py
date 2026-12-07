@@ -45,7 +45,7 @@ class AssetContractTests(unittest.TestCase):
                     self.assertTrue(spec['blockers'])
                 for dependency in spec.get('requires_queries',[]) + spec.get('candidate_queries',[]):
                     self.assertIn(dependency,self.specs)
-        self.assertEqual(len(files),40)
+        self.assertEqual(len(files),41)
         self.assertEqual({p.name for p in BASE.iterdir()}, {'projects.yaml','tasks.yaml','monthly_tasks.yaml','performance.yaml','funds.yaml'})
         self.assertIn('performance_latest_feedback', self.specs)
 

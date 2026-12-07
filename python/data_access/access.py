@@ -20,6 +20,7 @@ def resolve_data_access(context, source, config, catalog):
         schema = catalog.schema(source['source_key'], domain)
         _, assets = catalog.domain(source['source_key'], domain)
         allowed = {k: schema.get(k, []) for k in ('tables', 'functions', 'internal_columns')}
+        allowed['fixed_query_functions'] = schema.get('fixed_query_functions', {})
         allowed['tenant_column'] = schema.get('tenant_column')
         if not allowed['tenant_column'] or any(allowed['tenant_column'] not in columns
                                               for columns in allowed['tables'].values()):
@@ -39,4 +40,8 @@ def domain_policy(policy, domain, query_id=None):
         raise DataError('DOMAIN_FORBIDDEN')
     if query_id and query_id not in allowed['queries']:
         raise DataError('QUERY_FORBIDDEN')
+    extra = allowed.get('fixed_query_functions', {}).get(query_id)
+    if extra:
+        # 只给已登记的固定查询补充函数；动态 SQL 和其他指标沿用域的公共名单。
+        return {**allowed, 'functions': [*allowed['functions'], *extra]}
     return allowed

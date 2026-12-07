@@ -93,6 +93,18 @@ class QuerySemanticsTests(unittest.TestCase):
     def perf(self, id, **kw):
         self.add('performance', **{'id_':id,'project_id_':'p1','stage_id_':'s1','level_':3,'name_':'指标-'+id, **kw})
 
+    def test_directory_counts_distinguish_unmarked_projects_from_other_declared_categories(self):
+        for key, flag in [('国', '1'), ('其他甲', '2'), ('其他乙', '2'), ('普通', '0'), ('未填', None)]:
+            self.add('project', id_=key, name_=key, high_flag_=flag, level_name_='省级')
+        self.add('project', id_='外校', tenant_id_='tenant-b', high_flag_='2')
+        self.add('project', id_='已删', delete_flag_='1', high_flag_='2')
+        rows = self.query('project_catalog')
+        self.assertEqual({r['project_name']: (r.get('mark_label'), r.get('same_mark_count')) for r in rows},
+                         {'国': ('已登记国双高', 1), '其他甲': ('其他已登记类别', 2), '其他乙': ('其他已登记类别', 2),
+                          '普通': ('无国双高标记', 1), '未填': ('类别未填', 1)})
+        selected, = self.query('project_catalog', project_id='其他乙')
+        self.assertEqual(selected.get('same_mark_count'), 1)
+
     def test_all_defined_sql_prepares_and_empty_is_not_zero_progress(self):
         for id, spec in self.specs.items():
             if spec['status'] == 'defined':
@@ -286,6 +298,17 @@ class QuerySemanticsTests(unittest.TestCase):
         self.assertEqual((task.get('complete_value'),task.get('unit_name')),('12','人次'))
         self.assertEqual(feedback['year_complete_value'],'完成')
 
+    def test_feedback_keeps_task_code_level_and_reported_progress_for_same_name_tasks(self):
+        self.project()
+        self.add('stage', id_='s1', project_id_='p1', name_='样例阶段')
+        for key, code, level, reported in [('parent', 'A-3', 3, 48), ('child', 'A-3-1', 4, 0)]:
+            self.task(key, code_=code, name_='联合课程', level_=level, progress_=100)
+            self.add('task_feedback', id_='f-' + key, project_id_='p1', task_id_=key, state_='1',
+                     date_='2024-05-14', progress_=reported)
+        rows = self.query('task_feedback_candidates', year='样例阶段', start_date='2024-05-01', end_date='2024-06-01')
+        self.assertCountEqual([(r.get('task_code'), r.get('task_level'), r['feedback_date'], r['progress'])
+                               for r in rows], [('A-3', 3, '2024-05-14', 48), ('A-3-1', 4, '2024-05-14', 0)])
+
     def test_task_scope_years_project_flags_and_all_level_exceptions(self):
         self.project()
         self.add('project', id_='p2', name_='任务有效但项目标记不同', high_flag_='0')
@@ -440,6 +463,23 @@ class QuerySemanticsTests(unittest.TestCase):
         self.assertEqual(len(self.query('project_leaders')),1)
         self.assertEqual(len(self.query('task_members')),2)
         self.assertEqual(len(self.query('task_members',member_type='0')),1)
+
+    def test_stage_task_responsibilities_keep_unassigned_tasks_and_separate_roles(self):
+        self.add('stage',id_='s1',project_id_='p1',name_='2025')
+        self.task('a',code_='1',progress_=0)
+        self.task('b',code_='1',progress_=None)
+        self.task('c',stage_id_='outside')
+        for person,role in [('甲','0'),('甲','0'),('乙','0'),('参与人','1')]:
+            self.add('task_member',project_id_='p1',task_id_='a',type_=role,user_id_=person,user_name_=person)
+        for project,dept in [('p1','主部门'),('p1','主部门'),('other','其他项目')]:
+            self.add('task_org',project_id_=project,task_id_='a',main_org_id_='d',main_org_name_=dept)
+        result=self.query('task_responsibility_details',project_id='p1',year='2025',level=3,scope_mode='project')
+        self.assertEqual({(r['task_name'],r['current_progress'],r['role'],r['display_name']) for r in result},{
+            ('任务-a',0,'leader','甲'),('任务-a',0,'leader','乙'),('任务-a',0,'department','主部门'),
+            ('任务-b',None,None,None)})
+        self.assertEqual(len(result),4)
+        self.assertEqual(len({r['item_no'] for r in result}),2)
+        self.assertEqual({r['assignment_count'] for r in result},{3})
 
 
 if __name__ == '__main__':
