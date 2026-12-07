@@ -56,6 +56,17 @@ def _action(value):
     return 'RESTRICT' if value in (None, 'NO ACTION') else value
 
 
+def _matches_column_type(actual, expected, dialect, table_options):
+    # MySQL 有时把继承自表的字符集和排序规则也回显到列。只消去与表默认值相同的属性。
+    if table_options and isinstance(actual, String) and isinstance(expected, String):
+        actual = actual.copy()
+        for attr, option in (('charset', 'mysql_default charset'), ('collation', 'mysql_collate')):
+            value = getattr(actual, attr, None)
+            if value and not getattr(expected, attr, None) and value.lower() == table_options.get(option, '').lower():
+                setattr(actual, attr, None)
+    return _type_name(actual, dialect) == _type_name(expected, dialect)
+
+
 def _check_structure(db, expected):
     """基线与版本表无列默认值、生成列或 CHECK；按表核对，不沿外键反射其他表。"""
     inspector = inspect(db)
@@ -64,12 +75,13 @@ def _check_structure(db, expected):
             raise RuntimeError(f'config_schema_structure_mismatch: {table.name}.{part}')
 
         columns = {column['name']: column for column in inspector.get_columns(table.name)}
+        options = inspector.get_table_options(table.name) if db.dialect.name == 'mysql' else {}
         if set(columns) != set(table.c.keys()):
             mismatch('columns')
         for column in table.c:
             actual = columns[column.name]
             if (actual['nullable'] != column.nullable
-                    or _type_name(actual['type'], db.dialect) != _type_name(column.type, db.dialect)
+                    or not _matches_column_type(actual['type'], column.type, db.dialect, options)
                     or actual.get('default') is not None or actual.get('computed') or actual.get('identity')
                     or actual.get('autoincrement') is True):
                 mismatch(column.name)

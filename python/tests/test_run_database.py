@@ -98,6 +98,36 @@ class RunDatabaseTests(unittest.TestCase):
             reader.commit()
             self.assertEqual(reader.execute('SELECT COUNT(*) FROM runs').fetchone()[0], 1)
 
+    def test_historical_run_traces_remain_private_and_survive_upgrade_and_restart(self):
+        from runtime.run_schema import check_run_database, upgrade_run_database
+        self.create_legacy()
+        trace = ('old', 5, '{"private":"historical trace"}')
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute('''CREATE TABLE run_traces (
+                run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+                sequence INTEGER NOT NULL, event_json TEXT NOT NULL, PRIMARY KEY (run_id, sequence))''')
+            db.execute('INSERT INTO run_traces VALUES (?,?,?)', trace)
+            db.commit()
+        self.assertEqual(upgrade_run_database(self.path), 1)
+        self.assertEqual(check_run_database(self.path), 1)
+        self.assertEqual(upgrade_run_database(self.path), 1)
+        with RunStore(self.path) as store:
+            self.assertEqual([e['sequence'] for e in store.events_after('old')], [3, 9])
+        with closing(sqlite3.connect(self.path)) as db:
+            self.assertEqual(db.execute('SELECT * FROM run_traces').fetchall(), [trace])
+
+    def test_wrong_historical_trace_foreign_key_is_rejected_before_adoption(self):
+        from runtime.run_schema import upgrade_run_database
+        self.create_legacy()
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute('''CREATE TABLE run_traces (
+                run_id TEXT NOT NULL REFERENCES runs(run_id), sequence INTEGER NOT NULL,
+                event_json TEXT NOT NULL, PRIMARY KEY (run_id, sequence))''')
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'schema'):
+            upgrade_run_database(self.path)
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_concurrent_upgrades_adopt_one_version_and_readers_see_committed_wal(self):
         from runtime.run_schema import check_run_database, upgrade_run_database
         self.create_legacy()
