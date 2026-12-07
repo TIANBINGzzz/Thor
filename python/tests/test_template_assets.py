@@ -51,8 +51,13 @@ class TemplateDocumentTests(unittest.TestCase):
         self.assertFalse(cover.footer._element.xpath('.//w:p[.//w:t]'))
         self.assertEqual(body._sectPr.xpath('./w:pgNumType/@w:start'), ['1'])
         self.assertTrue(any('PAGE' in code for code in body.footer._element.xpath('.//w:instrText/text()')))
-        title = next(p for p in template.paragraphs if p.text.strip())
-        self.assertEqual(title.style.name, 'Title')
+        cover_elements = template.element.body.xpath('./w:sdt[1]/preceding-sibling::*')
+        self.assertEqual(
+            [(node.xpath('./w:pPr/w:pStyle/@w:val'), ''.join(node.xpath('.//w:t/text()')))
+             for node in cover_elements],
+            [(['Title'], '双高项目群〔年份〕年度建设报告'), (['CoverDate'], 'YYYY年M月D日')],
+        )
+        self.assertTrue(template.element.body.xpath('./w:sdt[1]/w:sdtContent/w:p[1]/w:pPr/w:pageBreakBefore'))
         self.assertEqual(template.styles['Title'].paragraph_format.alignment, 1)  # WD_ALIGN_PARAGRAPH.CENTER
         self.assertEqual(template.styles['Title'].font.size.pt, 22)
         self.assertEqual(template.styles['Heading 1'].font.size.pt, 16)

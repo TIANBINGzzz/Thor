@@ -103,7 +103,7 @@ MySQL `settings/runtime` 的 `value.observability.enabled` 控制采集，重启
 
 ### 双高数据长文：DH-LONG-REPORT-01
 
-新会话选择 `document-writing` 和 `doublehigh-annual`（测试环境须先登记模板）。题目：请使用本轮授权双高数据写年度建设与执行情况报告，按指定年度及反馈窗口覆盖项目群、建设、资金、执行、反馈与待补材料。填写封面上的报告年度、项目范围和取数日期。内部数据缺项时，仅补充适用的官方公开资料并标明出处，无法核实则说明缺口。按[模板指南](../python/capability_packs/document-writing/templates/doublehigh-annual/writing-guide.md)呈现，正文约 5,000–8,000 字，交付可下载的 DOCX 与 PDF。
+新会话选择 `document-writing` 和 `doublehigh-annual`（测试环境须先登记模板）。题目：请使用本轮授权双高数据写年度建设报告，按指定年度及反馈窗口覆盖项目群、建设、资金、执行、反馈与待补材料。内部数据缺项时，仅补充适用的官方公开资料并标明出处，无法核实则说明缺口。按[模板指南](../python/capability_packs/document-writing/templates/doublehigh-annual/writing-guide.md)填写并核对独立封面的标题和日期，正文约 5,000–8,000 字，交付可下载的 DOCX 与 PDF。
 
 - 独立能力对照可将[长文实验提示](longform-writing.prompt.md)作为候选能力正文，登记同一模板和授权数据源，挂载 `data`、`web`、`images`、`office`、`documents`、`artifacts`。该文件供本地评估与配置审阅，Runtime 不从此处读取部署配置。
 - 执行前冻结年度、反馈窗口、授权范围、模板和证据基准；样本至少两个双高项目群，每群有本年度阶段、3 个一级任务及 20 个三级任务，合计至少 50 个三级任务、8 条期内已审核反馈及两类资金来源。资金与任务须有可复算记录。样本不足记未覆盖，不换租户、不补造数据。
