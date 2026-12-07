@@ -1,0 +1,6 @@
+--- a/update_python.sh
++++ b/update_python.sh
+@@ -86,2 +86,3 @@
+     -v "${APPLICATION_FILE}:/app/config/application.yml:ro" \
++    -v "${DATA_DIR}:/app/.scribe-runs" \
+     "$IMAGE" deploy/entrypoint.py --check
