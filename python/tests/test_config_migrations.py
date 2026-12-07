@@ -6,7 +6,7 @@ from pathlib import Path
 from shutil import copytree
 from tempfile import TemporaryDirectory
 from textwrap import dedent
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from alembic.script import ScriptDirectory
 from cryptography.fernet import Fernet
@@ -19,6 +19,34 @@ HEAD = '0003_test_school'
 
 
 class ConfigMigrationTests(unittest.TestCase):
+    def test_mysql_reflected_text_columns_match_the_unqualified_baseline(self):
+        from sqlalchemy import String, Table, Text
+        from sqlalchemy.dialects import mysql
+        from runtime.config_schema import _check_structure
+
+        schema = MetaData()
+        table = Table('runtime_text_example', schema, Column('ref', String(96)), Column('body', Text))
+        db = Mock(dialect=mysql.dialect())
+        inspector = Mock()
+        inspector.get_table_options.return_value = {'mysql_default charset': 'utf8mb4',
+                                                   'mysql_collate': 'utf8mb4_general_ci'}
+        inspector.get_pk_constraint.return_value = {'constrained_columns': []}
+        for method in ('get_unique_constraints', 'get_foreign_keys', 'get_check_constraints', 'get_indexes'):
+            getattr(inspector, method).return_value = []
+        columns = [{'name': 'ref', 'nullable': True, 'type': mysql.VARCHAR(
+                        96, charset='utf8mb4', collation='utf8mb4_general_ci')},
+                   {'name': 'body', 'nullable': True, 'type': mysql.TEXT(collation='utf8mb4_general_ci')}]
+        inspector.get_columns.return_value = columns
+        with patch('runtime.config_schema.inspect', return_value=inspector):
+            _check_structure(db, schema)
+            for changed in (mysql.VARCHAR(95, collation='utf8mb4_general_ci'),
+                            mysql.VARCHAR(96, collation='utf8mb4_bin'),
+                            mysql.VARCHAR(96, charset='latin1', collation='latin1_general_ci')):
+                with self.subTest(changed=changed.compile(dialect=db.dialect)):
+                    columns[0]['type'] = changed
+                    with self.assertRaisesRegex(RuntimeError, table.name + r'\.ref'):
+                        _check_structure(db, schema)
+
     def setUp(self):
         from runtime.config_schema import BASELINE_REVISION, _alembic_config, check_config_database, upgrade_config_database
         self.baseline = ScriptDirectory.from_config(_alembic_config()).get_revision(BASELINE_REVISION).module.schema

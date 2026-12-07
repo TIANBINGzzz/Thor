@@ -54,12 +54,20 @@ def _check_v1_layout(db: sqlite3.Connection, *, legacy: bool = False) -> set[str
         return set()
     names = set(objects)
     core = {'runs', 'run_events'}
-    allowed = set(_V1_TABLES)
-    required = core if legacy else allowed
+    required = core if legacy else set(_V1_TABLES)
+    # 早期 RunStore 的私有跟踪表原位保留；新库无需创建，业务事件接口也不读取它。
+    allowed = set(_V1_TABLES) | {'run_traces'}
     if legacy:
         allowed.add('run_knowledge_sources')
     if not required <= names <= allowed or 'view' in objects.values():
         raise RuntimeError('unrecognized RunStore SQLite database schema')
+    if 'run_traces' in names:
+        fields = [row[1:] for row in db.execute('PRAGMA table_xinfo(run_traces)')]
+        foreign = [row[2:] for row in db.execute('PRAGMA foreign_key_list(run_traces)')]
+        if (fields != [('run_id', 'TEXT', 1, None, 1, 0), ('sequence', 'INTEGER', 1, None, 2, 0),
+                       ('event_json', 'TEXT', 1, None, 0, 0)]
+                or foreign != [('runs', 'run_id', 'run_id', 'NO ACTION', 'CASCADE', 'NONE')]):
+            raise RuntimeError('unrecognized RunStore SQLite schema for run_traces')
 
     def columns(table):
         return {row[1]: row[5] for row in db.execute(f'PRAGMA table_info({table})')}
