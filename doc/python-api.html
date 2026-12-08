@@ -537,7 +537,7 @@ event: message.delta
 data: {"protocolVersion":"agent-events/v1","runId":"run_01","sequence":4,"eventId":"evt_04","occurredAt":1725400001500,"type":"message.delta","payload":{"textDelta":"回复片段","displayName":""}}
 
 </pre></div></details>
-<div class="note"><strong>知识库与网页出处。</strong>Python 使用 <code>knowledge.sources</code> 和 <code>web.sources</code> 推送本轮候选，按 sequence 重放，每批最多 20 项。知识库快照含文档标题、摘录和最多 5 个原文位置，每段 quote 和 excerpt 最多 300 个 Unicode 码点。网页快照含标题、公开链接和可选页面时间线索。两类事件均沿用原 Run 的租户与用户授权。</div>
+<div class="note"><strong>知识库与网页出处。</strong>Python 使用 <code>knowledge.sources</code> 和 <code>web.sources</code> 推送本轮候选，按 sequence 重放，每批最多 20 项。知识库快照含文档标题、摘录和最多 5 个原文位置，每段 quote 和 excerpt 最多 300 个 Unicode 码点。网页快照可分别展示站点名和页面标题，完整链接用于打开原网页。两类事件均沿用原 Run 的租户与用户授权。</div>
 <div class="code-wrap"><div class="code-label">事件 JSON · knowledge.sources</div><button class="copy" type="button">复制</button><pre>{
   "protocolVersion": "agent-events/v1",
   "runId": "run_01",
@@ -573,7 +573,17 @@ data: {"protocolVersion":"agent-events/v1","runId":"run_01","sequence":4,"eventI
 <p>Java 按序追加 <code>message.delta.payload.textDelta</code> 得到正文。Python 在发送前把已登记的正文角标排到相邻标点之后，例如 <code>结论。[^k1][^w2]</code>。Java 从 <code>run.completed.payload.retrieverResources</code> 读取下方的 JSON 对象，原样随助手消息保存。Python 按正文首次引用的顺序选取快照。同名 Markdown 链接定义不能替换本轮登记的出处。没有引用时 <code>items</code> 为空数组，失败或取消时省略该对象。Runtime 同时提交 Run 终态和对应事件，提交后才发送 SSE。在 24 小时回放期内，只补收成功终态也能得到完整出处快照。历史出处随 Java 消息保存。前端按 <code>items</code> 顺序编号、按 <code>kind</code> 展示，标题和摘录按文本渲染。</p>
 <div class="code-wrap"><div class="code-label">成功终态 · payload.retrieverResources（正文只引用一个网页）</div><button class="copy" type="button">复制</button><pre>{
   "version": 1,
-  "items": [{"ref": "w1", "kind": "web", "title": "RFC 6585", "url": "https://www.rfc-editor.org/rfc/rfc6585"}]
+  "items": [
+    {
+      "ref": "w1",
+      "kind": "web",
+      "title": "RFC 6585: Additional HTTP Status Codes",
+      "url": "https://www.rfc-editor.org/rfc/rfc6585",
+      "siteName": "RFC Editor",
+      "icon": "https://www.rfc-editor.org/favicon.ico",
+      "index": 2
+    }
+  ]
 }</pre></div>
 <p><code>type</code> 告诉接入方“发生了什么”；<code>payload</code> 是这件事的具体数据；<code>runId</code> 表示属于哪一次请求。下表的前端处理是接入建议，需由 Java 转发和前端实现。</p>
 <h3>显示名称由 Python 提供</h3>
@@ -623,7 +633,7 @@ data: {"protocolVersion":"agent-events/v1","runId":"run_01","sequence":4,"eventI
 <tr><td><code>run.started</code><br>Python 开始处理本次请求</td><td><code>status: "running"</code>；双高问数或报告固定测试学校时另含 <code>dataScopeLabel: "【测试学校数据】"</code>。普通问数正文和报告交付文件名携带同一前缀，结构化结果按原 Schema 返回。</td><td>displayName 为空；开始处理不代表模型已经启动。初始“正在思考”由 model_starting 阶段发送，思考增量不生成公共状态事件。</td></tr>
 <tr><td><code>phase</code><br>当前处理步骤有变化</td><td><code>name</code> 是步骤名称，取值见下表。不包含模型思考内容。</td><td>displayName 非空时更新步骤提示；不要把步骤名加进回答正文。</td></tr>
 <tr><td><code>message.delta</code><br>收到一小段新回答</td><td><code>textDelta</code> 是这次新生成的文字，不是完整回答。例如本次是“你好”，下次可能是“，有什么可以帮你？”。</td><td>把这段文字加在已有回答的末尾，效果像逐字显示。按 sequence 的顺序处理，同一条事件只加一次，详见下面示例。</td></tr>
-<tr><td><code>knowledge.sources</code> / <code>web.sources</code><br>本轮检索登记了新出处</td><td><code>payload.items</code> 每项都有本 Run 的 <code>ref</code> 和 <code>kind</code>。知识库结构见上例。网页还带 <code>title</code>、<code>url</code> 和可选 <code>pageAge</code>。</td><td>用于流式显示候选。只保存最终回答时，可跳过这两类事件。</td></tr>
+<tr><td><code>knowledge.sources</code> / <code>web.sources</code><br>本轮检索登记了新出处</td><td><code>payload.items</code> 每项都有本 Run 的 <code>ref</code> 和 <code>kind</code>。网页还带 <code>title</code>、<code>url</code>、<code>siteName</code>，以及可选的图标链接 <code>icon</code>、搜索序号 <code>index</code> 和页面时间线索 <code>pageAge</code>。历史快照可能缺少新增字段。</td><td>用于流式显示候选。站点名缺失时可显示链接主机名。正文按 <code>ref</code> 关联引用。</td></tr>
 <tr><td><code>tool.started</code><br>开始调用一个工具</td><td><code>toolCallId</code> 是调用 ID（上游提供时返回）；<code>toolKey</code> 是公开分类；<code>displayName</code> 是显示名称；<code>status: "started"</code> 表示开始。</td><td>displayName 非空时显示该工具正在处理；空字符串时不新增工具提示。工具状态与正文分开显示。</td></tr>
 <tr><td><code>tool.progress</code><br>工具报告自己仍在执行</td><td>调用 ID、分类和名称同上；<code>status: "running"</code> 表示未结束。不包含完成百分比，Python 会按调用 ID 补齐已知名称。</td><td>更新该工具的处理中状态。并非每次调用都会收到此事件，没有收到不等于卡住。</td></tr>
 <tr><td><code>tool.finished</code><br>这一次工具调用结束</td><td><code>status: "finished"</code> 表示结束；<code>isError: true</code> 表示这次工具调用报错，false 表示未报告错误；调用 ID、分类和名称同上。</td><td>结束该工具的加载状态，非空名称才展示提示。一次工具失败不代表整次请求失败，模型可能继续处理。</td></tr>

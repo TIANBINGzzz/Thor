@@ -164,7 +164,9 @@ class AgentWorkerTests(unittest.TestCase):
             options = build_options({'capability_ref': 'conversation', 'model': 'selected-model',
                                      'credentials': {'platformBearer': 'business-secret'}})
         received = create.call_args.kwargs
-        self.assertEqual(received['base_url'], values['ANTHROPIC_BASE_URL'])
+        self.assertEqual(received['endpoint'],
+                         'https://workspace.cn-beijing.maas.aliyuncs.com'
+                         '/api/v1/services/aigc/multimodal-generation/generation')
         self.assertEqual(received['api_key'], 'model-secret')
         self.assertEqual(received['model'], load_execution_entry('conversation')['capability']['runtime']['model'])
         self.assertNotIn('business-secret', str(received))
