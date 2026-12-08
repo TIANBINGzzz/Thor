@@ -92,7 +92,7 @@ class ModelSettingsTests(unittest.TestCase):
         }}}), encoding='utf-8')
         return path
 
-    def test_explicit_nacos_file_ignores_local_override(self):
+    def test_explicit_settings_file_ignores_local_override(self):
         with tempfile.TemporaryDirectory() as folder:
             path = self.config(folder)
             settings = runtime_settings.load_model_settings(path)

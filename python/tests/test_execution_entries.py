@@ -208,7 +208,7 @@ class ExecutionEntryTests(unittest.TestCase):
             self.assertIn('review：按需核验', config['prompt'])
             self.assertIn('任务规则。', config['prompt'])
 
-    def test_capability_registration_rejects_multiple_workflows(self):
+    def test_capability_registration_rejects_legacy_workflow_field(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             manifest = {'ref': 'example', 'title': '示例', 'description': '示例',

@@ -6,12 +6,12 @@ from unittest.mock import patch
 
 from data_access.access import resolve_data_access
 from data_access.connections import load_config
-from data_access.context import DataContext, DataError
+from data_access.context import DataContext
 from data_access.catalog import Catalog
 
 
 class CustomerDataBoundaryTests(unittest.TestCase):
-    def test_connection_and_query_are_independent_of_catalog_permissions(self):
+    def test_source_policy_uses_catalog_assets_and_resolves_each_business_tenant(self):
         document = {'databases': {
             'schoolDoubleHigh': {'connection': {'driver': 'sqlite', 'database': 'test.db'},
                                  'access': {'tenantIds': ['self']},

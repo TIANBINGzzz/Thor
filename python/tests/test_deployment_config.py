@@ -126,7 +126,7 @@ class CustomerDeploymentTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '^deployment_config_invalid$'):
             self.initialize()
 
-    def test_missing_nacos_runtime_fields_cannot_be_filled_by_local_yaml(self):
+    def test_missing_runtime_fields_cannot_be_filled_by_local_yaml(self):
         for section, field in [('timeouts', 'worker-close-ms'), ('limits', 'max-turns'),
                                ('models', 'default'), ('worker-pool', 'max-idle'),
                                ('observability', 'enabled')]:

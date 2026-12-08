@@ -30,7 +30,7 @@ class CapabilityCompositionTests(unittest.TestCase):
         with patch('runtime.config.load_execution_entry', return_value={'capability': entry}):
             self.assertEqual(data_source_keys({'capability_ref': 'new-business'}), ['schoolDoubleHigh'])
 
-    def test_old_workflow_field_is_rejected(self):
+    def test_legacy_workflow_field_is_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary) / 'example'
             directory.mkdir()

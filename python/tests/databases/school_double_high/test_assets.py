@@ -65,7 +65,7 @@ class AssetContractTests(unittest.TestCase):
             output={f['name'] for f in self.specs[entity['query_id']]['output']}
             self.assertTrue({entity['id_field'],entity['name_field']} <= output)
 
-    def test_schema_has_verified_types_and_no_duplicate_workflow_binding(self):
+    def test_schema_has_verified_types_and_source_registration(self):
         self.assertEqual(len(self.tables),19)
         self.assertEqual(sum(map(len,self.tables.values())),211)
         self.assertNotIn('province_high_flag_', self.tables['t_hpm_project'])

@@ -65,7 +65,7 @@ class ObservationTests(unittest.TestCase):
             self.assertFalse((root/'unused').exists())
 
     @patch.dict(os.environ, {'CCSDK_OBSERVABILITY_ENABLED': '0'})
-    def test_emergency_stop_overrides_enabled_nacos_snapshot(self):
+    def test_emergency_stop_overrides_enabled_configuration_snapshot(self):
         with tempfile.TemporaryDirectory() as d:
             root=Path(d)
             self.configuration({'enabled': True})
