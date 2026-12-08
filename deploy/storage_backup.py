@@ -14,6 +14,11 @@ from runtime.config_schema import backup_table_names
 OWNED_TABLES = backup_table_names()
 PAYLOADS = ('database.sql', 'volume.tar')
 BACKUP_ROOT = '.migration-backups'
+# 仅识别 mkdtemp 生成的自动目录和备份暂存目录。
+_AUTO_BACKUP_DIRECTORY = re.compile(r'auto\.[a-z0-9_]{8}')
+_STAGED_BACKUP_DIRECTORY = re.compile(r'\.storage-[a-z0-9_]{8}')
+_SNAPSHOT_FILES = {*PAYLOADS, 'manifest.json'}
+_STAGING_FILES = _SNAPSHOT_FILES | {'tar.index'}
 
 
 def _mounts():
@@ -125,12 +130,79 @@ def _checksum(directory, tables):
     return digest.hexdigest()
 
 
+def _read_manifest(storage):
+    manifest_path = storage / 'manifest.json'
+    if storage.is_symlink() or manifest_path.is_symlink() or not manifest_path.is_file():
+        raise ValueError('storage_backup_incomplete')
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    if not isinstance(manifest, dict) or manifest.get('format') != 1:
+        raise ValueError('storage_backup_invalid')
+    for field in ('target', 'sha256'):
+        digest = manifest.get(field)
+        if not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+            raise ValueError('storage_backup_invalid')
+    tables = manifest.get('tables')
+    if (not isinstance(tables, list) or any(type(name) is not str or name not in OWNED_TABLES for name in tables)
+            or tables != sorted(set(tables))):
+        raise ValueError('storage_backup_invalid')
+    return manifest
+
+
 def _sync(path):
     fd = os.open(path, os.O_RDONLY)
     try:
         os.fsync(fd)
     finally:
         os.close(fd)
+
+
+def _remove_auto_backup(storage, names):
+    for name in names:
+        (storage / name).unlink()
+    storage.rmdir()
+    storage.parent.rmdir()
+
+
+def rotate_auto_backups(root, *, keep):
+    """持卷锁且无待恢复标记时，只清理镜像生成的快照和未发布归档。"""
+    if root.is_symlink() or not root.is_dir() or any(mount.is_relative_to(root) for mount in _mounts()):
+        return
+
+    completed = []
+    for backup in root.iterdir():
+        if not _AUTO_BACKUP_DIRECTORY.fullmatch(backup.name) or backup.is_symlink() or not backup.is_dir():
+            continue
+        children = list(backup.iterdir())
+        if not children:
+            backup.rmdir()
+            continue
+        if len(children) != 1:
+            continue
+        storage = children[0]
+        if storage.is_symlink() or not storage.is_dir():
+            continue
+        files = list(storage.iterdir())
+        if any(path.is_symlink() or not path.is_file() for path in files):
+            continue
+        names = {path.name for path in files}
+        if storage.name == 'storage' and names == _SNAPSHOT_FILES:
+            try:
+                manifest = _read_manifest(storage)
+            except ValueError:
+                continue
+            archive = storage / 'volume.tar'
+            sql = storage / 'database.sql'
+            if archive.stat().st_size and bool(manifest['tables']) == bool(sql.stat().st_size):
+                completed.append((storage.stat().st_mtime_ns, storage))
+        elif (storage.name == '.pruning' and names <= _SNAPSHOT_FILES
+              or _STAGED_BACKUP_DIRECTORY.fullmatch(storage.name) and names <= _STAGING_FILES):
+            _remove_auto_backup(storage, names)
+
+    for _, storage in sorted(completed, reverse=True)[keep:]:
+        # 先取消发布。清理中断后，下次启动可移除余下文件。
+        discarded = storage.rename(storage.parent / '.pruning')
+        _sync(discarded.parent)
+        _remove_auto_backup(discarded, _SNAPSHOT_FILES)
 
 
 def _tar(action, volume, archive, *options):
@@ -195,19 +267,12 @@ def restore_storage(database_config, volume_dir, backup_dir, *, volume_name):
     """恢复同库同卷。发生 I/O 或 DDL 故障时保持停机，可从同一完整快照重新执行。"""
     config = database_config
     volume, storage, internal = _locations(volume_dir, backup_dir, volume_name)
-    manifest_path = storage / 'manifest.json'
-    if storage.is_symlink() or manifest_path.is_symlink() or not manifest_path.is_file():
-        raise ValueError('storage_backup_incomplete')
-    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
-    if not isinstance(manifest, dict) or manifest.get('format') != 1:
-        raise ValueError('storage_backup_invalid')
-    if manifest.get('target') != _target(config, volume_name):
+    manifest = _read_manifest(storage)
+    if manifest['target'] != _target(config, volume_name):
         raise ValueError('storage_backup_target_mismatch')
-    tables = manifest.get('tables')
+    tables = manifest['tables']
     sql = storage / 'database.sql'
-    if (not isinstance(tables, list) or any(type(t) is not str or t not in OWNED_TABLES for t in tables)
-            or tables != sorted(set(tables)) or manifest.get('sha256') != _checksum(storage, tables)
-            or bool(tables) != bool(sql.stat().st_size)):
+    if manifest['sha256'] != _checksum(storage, tables) or bool(tables) != bool(sql.stat().st_size):
         raise ValueError('storage_backup_invalid')
     archive = storage / 'volume.tar'
     _tar('--list', volume, archive)

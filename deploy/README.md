@@ -55,7 +55,7 @@ Flow 模板的 Codeup 服务连接、代码源、分支及主机组 ID 由实际
    ```
 
 3. 在单副本维护窗口停止新 Run 和配置写入，等待在途 Run 完成。镜像 `--check` 只读核对已挂载的存储。只挂 YAML 的预检容器校验配置库，SQLite 留给挂卷的正式容器检查。已知且可升级的旧版本可通过预检；未知版本或配置库不可读会阻止发布。
-4. 直接启动镜像时，入口独占 `/app/.scribe-runs`。发现待升级步骤时，把配置表和运行卷成对备份至卷内 `.migration-backups/auto.*`，再迁移并启动服务。备份排除该备份目录。卷内文件须允许运行账号按原所有权恢复。应用启动期间的异常由镜像恢复快照，并阻止同一容器重试迁移。
+4. 直接启动镜像时，入口独占 `/app/.scribe-runs`。发现待升级步骤时，把配置表和运行卷成对备份至卷内 `.migration-backups/auto.*`，再迁移并启动服务。备份排除该备份目录。镜像启动时保留最近两份完整的自动备份，升级前先腾出一份的位置，仍需预留完整归档的空间。该目录专用于自动备份，手动备份和运行数据使用各自的目录。卷内文件须允许运行账号按原所有权恢复。应用启动期间的异常由镜像恢复快照，并阻止同一容器重试迁移。
 5. 发布机健康等待需覆盖备份、升级和启动。强制终止可能打断迁移或恢复，部署器仅回退镜像可能无法启动。发现 `.migration-backups/pending` 时保留现场，停写后用同一迁移镜像挂原卷和私有 YAML，执行镜像命令 `restore /app/.scribe-runs/.migration-backups/pending --volume-name ccsdk-runtime-data`，恢复成功后启动匹配的镜像。HTTP 端口绑定并开始服务后，恢复快照会覆盖其后的写入。
 
 Compose 发布由 `deploy.sh` 在停服后调用同一套维护命令。自动备份保存在 `CCSDK_CONFIG_DIRECTORY/migration-backups/`，可用 `CCSDK_MIGRATION_BACKUP_ROOT` 指定其他持久目录。可显式执行 `sh deploy/deploy.sh upgrade "$backup_dir"` 或 `backup "$backup_dir"`。失败后按输出执行 `sh deploy/deploy.sh restore "$backup_dir"`，它同时恢复原数据和镜像。保留原私有 YAML、CA 和根密钥，必要时用 `CCSDK_ROLLBACK_APPLICATION_FILE` 指定原 YAML。

@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import sys
 import tempfile
 
 from runtime.application_config import install_application
@@ -9,11 +10,12 @@ from runtime.config_schema import config_upgrade_required, upgrade_config_databa
 from runtime.deployment_config import initialize_deployment
 from runtime.initial_config import initialize_configuration
 from runtime.run_schema import run_upgrade_required, upgrade_run_database
-from storage_backup import BACKUP_ROOT, _mounts, _sync, backup_storage, restore_storage
+from storage_backup import BACKUP_ROOT, _mounts, _sync, backup_storage, restore_storage, rotate_auto_backups
 
 
 VOLUME = Path('/app/.scribe-runs')
 VOLUME_NAME = 'ccsdk-runtime-data'
+AUTO_BACKUP_KEEP = 2
 # Docker 自动重启沿用容器层；下一次部署的新容器可在配置修正后重试。
 FAILED_START = Path('/tmp/ccsdk-startup-rolled-back')
 
@@ -42,6 +44,8 @@ def _run_database(document, volume):
     target = Path(document['server']['run-db']).resolve()
     if volume not in target.parents:
         raise ValueError('configured_run_database_outside_volume')
+    if target.is_relative_to(volume / BACKUP_ROOT):
+        raise ValueError('configured_run_database_inside_backup_root')
     return target
 
 
@@ -109,11 +113,17 @@ def startup_storage(document, store, volume):
         run_db = _run_database(document, volume)
         config_pending = config_upgrade_required(store, allow_empty=False)
         run_pending = run_upgrade_required(run_db)
-        if not (config_pending or run_pending):
+        needs_upgrade = config_pending or run_pending
+        marker = pending_marker(volume)
+        keep = AUTO_BACKUP_KEEP - 1 if needs_upgrade else AUTO_BACKUP_KEEP
+        try:
+            rotate_auto_backups(marker.parent, keep=keep)
+        except OSError as error:
+            print(f'storage_backup_rotation_failed: {error.strerror}', file=sys.stderr, flush=True)
+        if not needs_upgrade:
             yield None
             return
 
-        marker = pending_marker(volume)
         marker.parent.mkdir(mode=0o700, exist_ok=True)
         backup = Path(tempfile.mkdtemp(prefix='auto.', dir=marker.parent))
         database = document['config-database']

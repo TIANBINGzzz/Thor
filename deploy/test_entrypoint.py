@@ -1,5 +1,6 @@
 """部署维护命令复用启动 YAML 中的 MySQL 账号。"""
 import io
+import json
 import os
 from contextlib import redirect_stdout
 from pathlib import Path
@@ -96,6 +97,17 @@ class ImageStartupTests(unittest.TestCase):
         self.config_status = self.enterContext(patch('image_startup.config_upgrade_required', return_value=True))
         self.run_status = self.enterContext(patch('image_startup.run_upgrade_required', return_value=False))
 
+    def _snapshot(self, name, timestamp):
+        backup = image_startup.pending_marker(self.volume).parent / name
+        storage = backup / 'storage'
+        storage.mkdir(parents=True)
+        (storage / 'database.sql').touch()
+        (storage / 'volume.tar').write_bytes(b'run data')
+        manifest = {'format': 1, 'target': '0' * 64, 'tables': [], 'sha256': '1' * 64}
+        (storage / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
+        os.utime(storage, (timestamp, timestamp))
+        return backup
+
     def test_check_without_data_mount_validates_available_configuration_and_leaves_storage_untouched(self):
         self.mounts.return_value = {}
         with patch.object(sys, 'argv', ['entrypoint.py', '--check']), \
@@ -121,13 +133,83 @@ class ImageStartupTests(unittest.TestCase):
 
     def test_pending_snapshot_blocks_even_when_versions_are_current(self):
         marker = image_startup.pending_marker(self.volume)
-        marker.parent.mkdir()
-        marker.symlink_to('auto.interrupted')
+        snapshot = self._snapshot('auto.zzzzzzzz', 1)
+        self._snapshot('auto.aaaaaaaa', 2)
+        self._snapshot('auto.bbbbbbbb', 3)
+        marker.symlink_to(snapshot.name)
         self.config_status.return_value = False
         with self.assertRaisesRegex(RuntimeError, 'migration_interrupted'):
             with image_startup.startup_storage(self.document, self.store, self.volume):
                 self.fail('accepted a partially completed deployment')
-        self.assertEqual(marker.readlink(), Path('auto.interrupted'))
+        self.assertEqual(marker.readlink(), Path(snapshot.name))
+        self.assertEqual((marker / 'storage' / 'volume.tar').read_bytes(), b'run data')
+
+    def test_current_schema_prunes_old_and_interrupted_automatic_backups(self):
+        newest = self._snapshot('auto.aaaaaaaa', 3)
+        recent = self._snapshot('auto.mmmmmmmm', 2)
+        self._snapshot('auto.zzzzzzzz', 1)
+        root = newest.parent
+        staged = root / 'auto.dddddddd' / '.storage-12345678'
+        staged.mkdir(parents=True)
+        (staged / 'volume.tar').write_bytes(b'partial data')
+        (staged / 'tar.index').touch()
+        retired = root / 'auto.rrrrrrrr' / '.pruning'
+        retired.mkdir(parents=True)
+        (retired / 'volume.tar').write_bytes(b'partially removed backup')
+        manual = self._snapshot('manual', 1)
+        linked = root / 'auto.llllllll'
+        linked.symlink_to(manual)
+        unknown = self._snapshot('auto.uuuuuuuu', 1)
+        (unknown / 'storage' / 'notes.txt').touch()
+        self.config_status.return_value = False
+
+        with image_startup.startup_storage(self.document, self.store, self.volume) as ready:
+            self.assertIsNone(ready)
+
+        self.assertEqual(set(root.iterdir()), {newest, recent, manual, linked, unknown})
+        self.assertTrue(linked.is_symlink())
+        self.assertTrue((unknown / 'storage' / 'notes.txt').is_file())
+        self.assertEqual((manual / 'storage' / 'volume.tar').read_bytes(), b'run data')
+
+    def test_invalid_newer_snapshots_do_not_displace_complete_ones(self):
+        recent = self._snapshot('auto.aaaaaaaa', 2)
+        previous = self._snapshot('auto.bbbbbbbb', 1)
+        malformed = self._snapshot('auto.cccccccc', 3)
+        (malformed / 'storage' / 'manifest.json').write_text('{}', encoding='utf-8')
+        truncated = self._snapshot('auto.dddddddd', 4)
+        (truncated / 'storage' / 'volume.tar').write_bytes(b'')
+        self.config_status.return_value = False
+
+        with image_startup.startup_storage(self.document, self.store, self.volume):
+            pass
+
+        self.assertEqual(set(recent.parent.iterdir()), {recent, previous, malformed, truncated})
+
+    def test_runstore_cannot_be_in_the_reserved_backup_directory(self):
+        snapshot = self._snapshot('auto.aaaaaaaa', 1)
+        self.document['server']['run-db'] = str(snapshot / 'storage' / 'volume.tar')
+        with self.assertRaisesRegex(ValueError, 'configured_run_database_inside_backup_root'):
+            with image_startup.startup_storage(self.document, self.store, self.volume):
+                self.fail('accepted a RunStore excluded from the backup')
+        self.assertTrue((snapshot / 'storage' / 'volume.tar').is_file())
+
+    def test_migration_frees_an_old_backup_slot_before_archiving(self):
+        oldest = self._snapshot('auto.zzzzzzzz', 1)
+        recent = self._snapshot('auto.aaaaaaaa', 2)
+
+        def write_backup(database, volume, directory, *, volume_name):
+            self.assertFalse(oldest.exists())
+            self.assertTrue(recent.is_dir())
+            self._snapshot(directory.name, 3)
+
+        with patch('image_startup.backup_storage', side_effect=write_backup), \
+             patch('image_startup.upgrade_storage', return_value=('new', 1)):
+            with image_startup.startup_storage(self.document, self.store, self.volume) as ready:
+                marker = image_startup.pending_marker(self.volume)
+                new = marker.parent / marker.readlink()
+                ready()
+
+        self.assertEqual(set(recent.parent.iterdir()), {recent, new})
 
     def test_volume_lock_excludes_a_second_runtime_until_first_exits(self):
         self.config_status.return_value = False
