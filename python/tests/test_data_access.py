@@ -1,10 +1,13 @@
 import asyncio
 from copy import deepcopy
 from dataclasses import replace
+from contextlib import redirect_stdout
+import io
 import json
 from pathlib import Path
 import shutil
 import sqlite3
+import sys
 import tempfile
 import unittest
 import yaml
@@ -494,6 +497,19 @@ class DataAccessTests(unittest.TestCase):
 
 
 class RegisteredAssetsTests(unittest.TestCase):
+    def test_validation_cli_applies_query_specific_function_policy(self):
+        from data_access.__main__ import main
+
+        output = io.StringIO()
+        with patch.object(sys, 'argv', ['python -m data_access', 'validate']), redirect_stdout(output):
+            main()
+
+        self.assertEqual(json.loads(output.getvalue()), [{
+            'source_key': 'schoolDoubleHigh',
+            'defined_queries_validated': 41,
+            'connection_probed': False,
+        }])
+
     def test_chinese_business_queries_rank_existing_definitions(self):
         document = {'databases': {
             'schoolDoubleHigh': {'connection': {'driver': 'sqlite', 'database': 'unused.db'},

@@ -7,6 +7,7 @@ import os
 from .catalog import Catalog
 from .connections import Connections, load_config
 from .context import DataError
+from .access import domain_policy
 from .sql_policy import validate_sql
 
 
@@ -38,10 +39,15 @@ def main():
             count = 0
             for domain in source['domains']:
                 _, index = catalog.domain(source['source_key'], domain)
+                policy = {'domains': {domain: {
+                    **catalog.schema(source['source_key'], domain),
+                    'queries': [entry['id'] for entry in index['queries']],
+                }}}
                 for entry in index['queries']:
                     spec = catalog.spec(source['source_key'], domain, entry['id'])
                     if spec['status'] == 'defined':
-                        validate_sql(catalog.sql(source['source_key'], domain, spec), catalog.schema(source['source_key'], domain))
+                        validate_sql(catalog.sql(source['source_key'], domain, spec),
+                                    domain_policy(policy, domain, spec['id']))
                         count += 1
             if args.command == 'probe':
                 config = load_config(os.environ).get(source['source_key'])
