@@ -1,4 +1,4 @@
-"""本地 RunStore 的 SQLite 版本契约；只有显式升级负责持久化 DDL。"""
+"""本地 RunStore 的 SQLite 版本契约；只有镜像启动或部署维护入口升级。"""
 from contextlib import closing
 from pathlib import Path
 import sqlite3

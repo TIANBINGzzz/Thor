@@ -15,7 +15,7 @@ from sqlalchemy import Column, ForeignKeyConstraint, Integer, MetaData, UniqueCo
 from runtime.config_store import ConfigStore, TABLES, metadata
 from tests.deployment_fixtures import configuration_rows
 
-HEAD = '0004_doublehigh_brief'
+HEAD = ScriptDirectory(str(Path(__file__).resolve().parents[1] / 'config_migrations')).get_current_head()
 
 
 class ConfigMigrationTests(unittest.TestCase):
@@ -235,6 +235,8 @@ class ConfigMigrationTests(unittest.TestCase):
         from runtime.config_schema import config_upgrade_required, _version
 
         self.assertTrue(config_upgrade_required(self.store))
+        with self.assertRaisesRegex(RuntimeError, 'initial_config_required'):
+            config_upgrade_required(self.store, allow_empty=False)
         self.assertEqual(inspect(self.engine).get_table_names(), [])
 
         self.install_baseline()

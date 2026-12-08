@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import entrypoint
+import image_startup
 
 
 class DeploymentMaintenanceTests(unittest.TestCase):
@@ -25,9 +26,9 @@ class DeploymentMaintenanceTests(unittest.TestCase):
         store = object()
         with patch('runtime.application_config.load_application', return_value=application), \
              patch('runtime.config_store.configure_store', return_value=store) as configure_store, \
-             patch('runtime.config_schema.upgrade_config_database', return_value='rev-1'), \
-             patch('runtime.initial_config.initialize_configuration') as initialize, \
-             patch('runtime.run_schema.upgrade_run_database', return_value=4), \
+             patch('image_startup.upgrade_config_database', return_value='rev-1'), \
+             patch('image_startup.initialize_configuration') as initialize, \
+             patch('image_startup.upgrade_run_database', return_value=4), \
              patch.object(sys, 'stdin', io.StringIO('')):
             entrypoint.maintain(SimpleNamespace(action='upgrade', application=None))
 
@@ -79,6 +80,105 @@ class DeploymentMaintenanceTests(unittest.TestCase):
                 config_status.assert_called_once_with(store)
                 run_status.assert_called_once_with('.scribe-runs/runs.sqlite')
             self.assertEqual(output.getvalue(), expected + '\n')
+
+
+
+@unittest.skipUnless(sys.platform.startswith('linux'), '镜像入口使用 Linux 卷锁')
+class ImageStartupTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.volume = root / '.scribe-runs'
+        self.volume.mkdir()
+        self.document = {'config-database': {}, 'server': {'run-db': str(self.volume / 'runs.sqlite')}}
+        self.store = object()
+        self.mounts = self.enterContext(patch('image_startup._mounts', return_value={self.volume: None}))
+        self.enterContext(patch('image_startup.FAILED_START', root / 'failed-container'))
+        self.config_status = self.enterContext(patch('image_startup.config_upgrade_required', return_value=True))
+        self.run_status = self.enterContext(patch('image_startup.run_upgrade_required', return_value=False))
+
+    def test_check_without_data_mount_validates_available_configuration_and_leaves_storage_untouched(self):
+        self.mounts.return_value = {}
+        with patch.object(sys, 'argv', ['entrypoint.py', '--check']), \
+             patch('runtime.application_config.IN_RUNTIME_IMAGE', True), \
+             patch('runtime.application_config.load_application', return_value=self.document), \
+             patch('runtime.config_store.configure_store', return_value=self.store), \
+             patch('image_startup.VOLUME', self.volume), \
+             patch('image_startup.install_application'), patch('image_startup.initialize_deployment') as validate:
+            entrypoint.main()
+            self.config_status.assert_called_once_with(self.store, allow_empty=False)
+            self.config_status.return_value = False
+            validate.side_effect = ValueError('invalid deployment config')
+            with self.assertRaisesRegex(ValueError, 'invalid deployment config'):
+                entrypoint.main()
+        self.run_status.assert_not_called()
+        self.assertEqual(list(self.volume.iterdir()), [])
+
+    def test_mounted_check_rejects_unrecognized_runstore_before_migration(self):
+        self.run_status.side_effect = RuntimeError('unsupported RunStore SQLite version')
+        with self.assertRaisesRegex(RuntimeError, 'unsupported RunStore'):
+            image_startup.preflight(self.document, self.store, self.volume)
+        self.assertEqual(list(self.volume.iterdir()), [])
+
+    def test_pending_snapshot_blocks_even_when_versions_are_current(self):
+        marker = image_startup.pending_marker(self.volume)
+        marker.parent.mkdir()
+        marker.symlink_to('auto.interrupted')
+        self.config_status.return_value = False
+        with self.assertRaisesRegex(RuntimeError, 'migration_interrupted'):
+            with image_startup.startup_storage(self.document, self.store, self.volume):
+                self.fail('accepted a partially completed deployment')
+        self.assertEqual(marker.readlink(), Path('auto.interrupted'))
+
+    def test_volume_lock_excludes_a_second_runtime_until_first_exits(self):
+        self.config_status.return_value = False
+        with image_startup.startup_storage(self.document, self.store, self.volume) as ready:
+            self.assertIsNone(ready)
+            with self.assertRaisesRegex(RuntimeError, 'volume_in_use'):
+                with image_startup.startup_storage(self.document, self.store, self.volume):
+                    self.fail('two Runtime processes acquired the same volume')
+        with image_startup.lock_volume(self.volume):
+            self.assertEqual(list(self.volume.iterdir()), [])
+
+    def test_container_maintenance_cannot_write_while_runtime_owns_volume(self):
+        self.config_status.return_value = False
+        args = SimpleNamespace(action='upgrade', application=None)
+        with patch('runtime.application_config.IN_RUNTIME_IMAGE', True), \
+             patch('runtime.application_config.load_application', return_value=self.document), \
+             patch('image_startup.VOLUME', self.volume), \
+             patch('runtime.config_store.configure_store', return_value=self.store), \
+             patch('image_startup.upgrade_config_database') as upgrade, \
+             patch.object(sys, 'stdin', io.StringIO('')):
+            with image_startup.startup_storage(self.document, self.store, self.volume):
+                with self.assertRaisesRegex(RuntimeError, 'volume_in_use'):
+                    entrypoint.maintain(args)
+        upgrade.assert_not_called()
+
+    def test_failure_before_readiness_restores_the_same_snapshot_and_stops_restart_loop(self):
+        with patch('image_startup.backup_storage') as backup, \
+             patch('image_startup.upgrade_storage', return_value=('new', 1)), \
+             patch('image_startup.restore_storage') as restore:
+            with self.assertRaisesRegex(SystemExit, 'bind failed'):
+                with image_startup.startup_storage(self.document, self.store, self.volume):
+                    self.assertTrue(image_startup.pending_marker(self.volume).is_symlink())
+                    raise SystemExit('bind failed')
+            restore.assert_called_once_with(*backup.call_args.args, **backup.call_args.kwargs)
+            self.assertFalse(os.path.lexists(image_startup.pending_marker(self.volume)))
+            with self.assertRaisesRegex(RuntimeError, 'rolled_back'):
+                with image_startup.startup_storage(self.document, self.store, self.volume):
+                    self.fail('the same failed container reran the migration')
+            self.assertEqual(backup.call_count, 1)
+
+    def test_error_after_readiness_keeps_new_data_and_the_original_backup(self):
+        with patch('image_startup.backup_storage') as backup, \
+             patch('image_startup.upgrade_storage', return_value=('new', 1)), \
+             patch('image_startup.restore_storage') as restore:
+            with self.assertRaisesRegex(RuntimeError, 'after serving'):
+                with image_startup.startup_storage(self.document, self.store, self.volume) as ready:
+                    ready()
+                    raise RuntimeError('after serving')
+        restore.assert_not_called()
+        self.assertTrue(backup.call_args.args[2].is_dir())
+        self.assertFalse(os.path.lexists(image_startup.pending_marker(self.volume)))
 
 
 if __name__ == '__main__':

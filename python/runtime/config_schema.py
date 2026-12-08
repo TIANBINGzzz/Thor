@@ -166,12 +166,14 @@ def check_config_database(engine):
     return head
 
 
-def config_upgrade_required(store):
+def config_upgrade_required(store, *, allow_empty=True):
     """只读判断已知配置库是否落后于当前制品；不接管未知结构或 revision。"""
     scripts = ScriptDirectory.from_config(_alembic_config())
     head = _head(scripts)
     with store.engine.connect() as db:
-        current, _ = _inspect_revision(store, db, scripts, head)
+        current, adopt_baseline = _inspect_revision(store, db, scripts, head)
+        if current is None and not adopt_baseline and not allow_empty:
+            raise RuntimeError('initial_config_required: 首装请使用 upgrade 提供初始配置')
         return current != head
 
 

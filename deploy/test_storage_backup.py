@@ -59,11 +59,11 @@ class StorageBackupTests(unittest.TestCase):
 
         self.enterContext(patch.object(storage_backup.subprocess, 'run', side_effect=run))
 
-    def snapshot(self):
-        self.storage.backup_storage(self.config, self.volume, self.backup, volume_name='fixture')
+    def snapshot(self, backup=None):
+        self.storage.backup_storage(self.config, self.volume, backup or self.backup, volume_name='fixture')
 
-    def restore(self, name='fixture'):
-        self.storage.restore_storage(self.config, self.volume, self.backup, volume_name=name)
+    def restore(self, name='fixture', backup=None):
+        self.storage.restore_storage(self.config, self.volume, backup or self.backup, volume_name=name)
 
     @unittest.skipUnless(shutil.which('mariadb-dump') and shutil.which('mariadb'), '需要部署镜像的 MariaDB 客户端')
     def test_both_clients_can_parse_the_private_options_without_connecting(self):
@@ -159,3 +159,43 @@ class StorageBackupTests(unittest.TestCase):
         with self.assertRaises((RuntimeError, ValueError)):
             self.snapshot()
         self.assertFalse((self.backup / 'storage').exists())
+
+    def test_internal_paired_backup_excludes_itself_and_remains_restorable(self):
+        backup_root = self.volume / '.migration-backups'
+        backup_root.mkdir()
+        backup = backup_root / 'auto.fixture'
+        backup.mkdir()
+        older_backup = backup_root / 'auto.older'
+        older_backup.mkdir()
+        (older_backup / 'keep').write_bytes(b'older paired backup')
+        self.rows['runtime_model'] = ['before']
+        (self.volume / 'runs.sqlite3').write_bytes(b'before')
+
+        self.snapshot(backup)
+
+        archive = backup / 'storage' / 'volume.tar'
+        listed = self.real_run(['tar', '--list', '--file', str(archive), '--directory', str(self.volume)],
+                               check=True, capture_output=True, text=True).stdout.splitlines()
+        self.assertFalse(any('.migration-backups' in name for name in listed))
+        (backup_root / 'pending').symlink_to(backup.name)
+        inode = archive.stat().st_ino
+        self.rows['runtime_model'] = ['after']
+        (self.volume / 'runs.sqlite3').write_bytes(b'after')
+        (self.volume / 'new-output').touch()
+
+        self.restore(backup=backup)
+        self.assertEqual(self.rows['runtime_model'], ['before'])
+        self.assertEqual((self.volume / 'runs.sqlite3').read_bytes(), b'before')
+        self.assertFalse((self.volume / 'new-output').exists())
+        self.assertTrue((backup / 'storage' / 'manifest.json').is_file())
+        self.assertEqual((older_backup / 'keep').read_bytes(), b'older paired backup')
+        self.assertEqual((backup_root / 'pending').readlink(), Path(backup.name))
+        self.assertEqual(archive.stat().st_ino, inode)
+
+    def test_internal_backup_stops_if_ownership_cannot_be_restored_by_the_runtime(self):
+        backup = self.volume / '.migration-backups' / 'auto.fixture'
+        backup.mkdir(parents=True)
+        with patch.object(self.storage.os, 'geteuid', return_value=self.volume.stat().st_uid + 1):
+            with self.assertRaisesRegex(RuntimeError, 'storage_volume_owner_mismatch'):
+                self.snapshot(backup)
+        self.assertFalse((backup / 'storage').exists())

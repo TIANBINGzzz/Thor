@@ -13,6 +13,7 @@ from runtime.config_schema import backup_table_names
 
 OWNED_TABLES = backup_table_names()
 PAYLOADS = ('database.sql', 'volume.tar')
+BACKUP_ROOT = '.migration-backups'
 
 
 def _mounts():
@@ -38,14 +39,20 @@ def _locations(volume_dir, backup_dir, volume_name):
     if (volume.name != '.scribe-runs' or volume not in mounts
             or any(volume in mount.parents for mount in mounts)):
         raise ValueError('storage_volume_mount_invalid')
+    internal = backup.is_relative_to(volume)
+    if internal:
+        relative = backup.relative_to(volume)
+        if (len(relative.parts) != 2 or relative.parts[0] != BACKUP_ROOT
+                or not relative.parts[1].startswith('auto.')):
+            raise ValueError('storage_backup_location_invalid')
     backup_mount = next(p for p in (backup, *backup.parents) if p in mounts)
     dev, source = mounts[volume]
     other_dev, other_root = mounts[backup_mount]
     other = other_root / backup.relative_to(backup_mount)
-    if (backup.is_relative_to(volume) or volume.is_relative_to(backup)
-            or dev == other_dev and (source.is_relative_to(other) or other.is_relative_to(source))):
+    if (not internal and (volume.is_relative_to(backup)
+                          or dev == other_dev and (source.is_relative_to(other) or other.is_relative_to(source)))):
         raise ValueError('storage_backup_overlaps_volume')
-    return volume, backup / 'storage'
+    return volume, backup / 'storage', internal
 
 
 @contextmanager
@@ -131,12 +138,33 @@ def _tar(action, volume, archive, *options):
           '--file', str(archive), '--directory', str(volume), *options])
 
 
+def _check_archive_ownership(volume):
+    uid = os.geteuid()
+    if uid == 0:
+        return
+    groups = {os.getegid(), *os.getgroups()}
+
+    def check(path):
+        owner = path.lstat()
+        if owner.st_uid != uid or owner.st_gid not in groups:
+            raise RuntimeError('storage_volume_owner_mismatch: 运行账号无法恢复卷中原有文件的所有权')
+
+    check(volume)
+    for directory, folders, files in volume.walk():
+        if directory == volume and BACKUP_ROOT in folders:
+            folders.remove(BACKUP_ROOT)
+        for name in (*folders, *files):
+            check(directory / name)
+
+
 def backup_storage(database_config, volume_dir, backup_dir, *, volume_name):
     """在既有备份目录内原子发布 storage/；失败或重复执行不会覆盖完整快照。"""
     config = database_config
-    volume, storage = _locations(volume_dir, backup_dir, volume_name)
+    volume, storage, internal = _locations(volume_dir, backup_dir, volume_name)
     if os.path.lexists(storage):
         raise FileExistsError('storage_backup_exists')
+    if internal:
+        _check_archive_ownership(volume)
     with tempfile.TemporaryDirectory(prefix='.storage-', dir=storage.parent) as tmp:
         staged = Path(tmp)
         with _client_file(config) as option, (staged / 'database.sql').open('xb') as sql:
@@ -148,7 +176,8 @@ def backup_storage(database_config, volume_dir, backup_dir, *, volume_name):
                      stdout=sql)
         # 始终创建 0 级完整归档。GNU tar 的目录清单可在恢复时安全清除升级新增的文件。
         index = staged / 'tar.index'
-        _tar('--create', volume, staged / 'volume.tar', '--sparse', '--one-file-system',
+        exclusions = ('--exclude=./' + BACKUP_ROOT,) if internal else ()
+        _tar('--create', volume, staged / 'volume.tar', '--sparse', '--one-file-system', *exclusions,
              '--listed-incremental=' + str(index), '--level=0', '.')
         index.unlink()
         if tables and not (staged / 'database.sql').stat().st_size:
@@ -165,7 +194,7 @@ def backup_storage(database_config, volume_dir, backup_dir, *, volume_name):
 def restore_storage(database_config, volume_dir, backup_dir, *, volume_name):
     """恢复同库同卷。发生 I/O 或 DDL 故障时保持停机，可从同一完整快照重新执行。"""
     config = database_config
-    volume, storage = _locations(volume_dir, backup_dir, volume_name)
+    volume, storage, internal = _locations(volume_dir, backup_dir, volume_name)
     manifest_path = storage / 'manifest.json'
     if storage.is_symlink() or manifest_path.is_symlink() or not manifest_path.is_file():
         raise ValueError('storage_backup_incomplete')
@@ -191,4 +220,7 @@ def restore_storage(database_config, volume_dir, backup_dir, *, volume_name):
         if extra:
             names = ','.join(f'`{name}`' for name in sorted(extra))
             _run([*client, '--execute', 'SET SESSION FOREIGN_KEY_CHECKS=0; DROP TABLE ' + names])
-    _tar('--extract', volume, archive, '--listed-incremental=' + os.devnull, '--same-owner', '--same-permissions')
+    # 内置备份目录在打包时已存在且被排除。GNU tar 的目录清单保留它，恢复期间快照一直可读。
+    exclusions = ('--exclude=./' + BACKUP_ROOT,) if internal else ()
+    _tar('--extract', volume, archive, '--listed-incremental=' + os.devnull,
+         '--same-owner', '--same-permissions', *exclusions)

@@ -23,19 +23,7 @@
 | --- | --- |
 | 云效镜像包 | `flow.yml` -> `build.sh` -> `image.tar` 制品 -> `deploy.sh`/Compose。部署机需可下载制品 |
 | 仅构建 | 将 `flow-build.stages.yml` 用作 Flow 的 stages，保留组织自己的 sources/defaultWorkspace；无需运行密钥或部署主机组 |
-| 外部 ACR 发布 | 保留现有的参数和拉镜像步骤，随后调用镜像内的 `acr-deploy.sh`。首次接入见下方 |
-
-首次接入外部 ACR 时，用下方代码替换云效部署命令或主机 `update_python.sh` 中拉取镜像之后的旧预检、停服和启动步骤。目标镜像须包含 `acr-deploy.sh`。主机需有 `flock`、`mktemp` 和 `curl`。此后各次发布从对应镜像取脚本。
-
-```sh
-set -eu
-set +x
-image_id=$(docker image inspect --format '{{.Id}}' "$IMAGE")
-acr_deployer=$(mktemp)
-trap 'rm -f -- "$acr_deployer"' EXIT
-docker run --rm --pull never --network none --entrypoint cat "$image_id" /app/deploy/acr-deploy.sh > "$acr_deployer"
-sh "$acr_deployer" "$image_id" "$CONTAINER_NAME" "$HOST_PORT" "$DATA_DIR" "$APPLICATION_FILE"
-```
+| 外部 ACR 发布 | 云效拉取镜像并执行只读预检，停旧容器后用原数据卷启动新容器。镜像入口负责迁移 |
 
 两条发布路线共用镜像 `entrypoint.py`。构建使用可信 Linux amd64 Docker/BuildKit 环境，基础镜像、PyPI、Debian 源与制品服务须可达；NODE_IMAGE/PYTHON_IMAGE/PIP_INDEX_URL/DEBIAN_MIRROR 可覆盖镜像源。OfficeCLI 随源码校验交付，不在构建时从 GitHub 下载。
 
@@ -58,7 +46,7 @@ Flow 模板的 Codeup 服务连接、代码源、分支及主机组 ID 由实际
 
 ## 首装、升级与恢复
 
-1. DBA 创建 MySQL 库，并在启动 YAML 的 `config-database` 中配置账号。可以始终共用这一个账号；执行升级需要它对本产品表有建表、改表、索引及数据读写权限，普通运行只需要产品表的数据读写权限。若和其他产品共用数据库，可按本产品表授权；数据库里的其他业务表由原系统管理。
+1. DBA 创建 MySQL 库，并在启动 YAML 的 `config-database` 中配置账号。升级及恢复需要账号能读写本产品表、创建和修改表及索引、删除并重建备份中的表。配置库可与其他产品共享，各自按表授权。
 2. 只有首次初始化空库时，才需要另备初始配置 JSON，并设置 `CCSDK_INITIAL_CONFIG_FILE` 指向它。文件只含模型和 JWT 密钥等初始数据，不含 MySQL 账号；三个 JWT 密钥分别与对应调用方约定。初始模型密钥及 JWT 密钥按现有规则加密入库，之后不再需要此文件。部署脚本会把它通过标准输入只交给一次性升级容器。
 
    ```json
@@ -66,14 +54,13 @@ Flow 模板的 Codeup 服务连接、代码源、分支及主机组 ID 由实际
                "security":{"runtimeJwtSecret":"<执行密钥>","observationJwtSecret":"<观测密钥>","configurationJwtSecret":"<管理密钥>"}}}
    ```
 
-3. 在维护窗口发布，停止新 Run 和管理写入，等待在途 Run 完成。保留旧镜像及对应的私有启动 YAML、CA、根密钥。部署脚本用目标镜像执行只读 `--migration-status`。版本最新时跳过备份和迁移。需要迁移时，停止旧服务，备份本产品 MySQL 表和整个数据卷，再执行 `upgrade` 和 `--check`，校验通过后启动新服务。无法识别或读取版本时，旧服务继续运行。
-4. 维护窗口内失败时，使用同一新制品执行 `sh deploy/deploy.sh restore "$backup_dir"`。该命令用备份覆盖本产品数据及数据卷，恢复备份时的镜像；若私有 YAML 也变了，另设 `CCSDK_ROLLBACK_APPLICATION_FILE` 指向原文件。首装前没有服务时恢复后保持停机。开放流量后再恢复会丢失备份以来的新写入。单独备份用 `sh deploy/deploy.sh backup "$backup_dir"`，完成后恢复原运行状态。
+3. 在单副本维护窗口停止新 Run 和配置写入，等待在途 Run 完成。镜像 `--check` 只读核对已挂载的存储。只挂 YAML 的预检容器校验配置库，SQLite 留给挂卷的正式容器检查。已知且可升级的旧版本可通过预检；未知版本或配置库不可读会阻止发布。
+4. 直接启动镜像时，入口独占 `/app/.scribe-runs`。发现待升级步骤时，把配置表和运行卷成对备份至卷内 `.migration-backups/auto.*`，再迁移并启动服务。备份排除该备份目录。卷内文件须允许运行账号按原所有权恢复。应用启动期间的异常由镜像恢复快照，并阻止同一容器重试迁移。
+5. 发布机健康等待需覆盖备份、升级和启动。强制终止可能打断迁移或恢复，部署器仅回退镜像可能无法启动。发现 `.migration-backups/pending` 时保留现场，停写后用同一迁移镜像挂原卷和私有 YAML，执行镜像命令 `restore /app/.scribe-runs/.migration-backups/pending --volume-name ccsdk-runtime-data`，恢复成功后启动匹配的镜像。HTTP 端口绑定并开始服务后，恢复快照会覆盖其后的写入。
 
-Compose 自动备份默认在 `CCSDK_CONFIG_DIRECTORY/migration-backups/`，也可显式传 `upgrade "$backup_dir"`。外部 ACR 默认在 `${DATA_DIR}.migration-backups/`。两条路线都可设 `CCSDK_MIGRATION_BACKUP_ROOT` 改路径，使用相应部署命令的工作目录解析相对路径。备份失败时恢复原服务。迁移开始后发生失败时，部署保留原始备份并阻止重试，直至恢复。
+Compose 发布由 `deploy.sh` 在停服后调用同一套维护命令。自动备份保存在 `CCSDK_CONFIG_DIRECTORY/migration-backups/`，可用 `CCSDK_MIGRATION_BACKUP_ROOT` 指定其他持久目录。可显式执行 `sh deploy/deploy.sh upgrade "$backup_dir"` 或 `backup "$backup_dir"`。失败后按输出执行 `sh deploy/deploy.sh restore "$backup_dir"`，它同时恢复原数据和镜像。保留原私有 YAML、CA 和根密钥，必要时用 `CCSDK_ROLLBACK_APPLICATION_FILE` 指定原 YAML。
 
-外部 ACR 迁移失败时，用同一升级镜像和原部署参数重新执行上方接入代码，在最后一行末尾追加 `restore`。脚本恢复成对备份后启动保留的旧容器。
-
-镜像 `--check` 只做校验。无版本 MySQL 只接管完整匹配的已知基线，SQLite 对已知旧版逐步转换。本机非容器升级可在仓库根目录用 `python deploy/entrypoint.py upgrade`。首装时从标准输入传上述初始配置 JSON。使用 Compose 时 `CCSDK_INITIAL_CONFIG_FILE` 的相对路径基准是 `deploy` 目录，外部 ACR 使用执行部署命令的工作目录。
+本机非容器升级可在仓库根目录执行 `python deploy/entrypoint.py upgrade`；空库首次初始化通过标准输入传上述 JSON。`CCSDK_INITIAL_CONFIG_FILE` 供 Compose 部署使用，相对路径以 `deploy` 为基准。
 
 ## 独立观测接入
 

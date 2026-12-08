@@ -32,7 +32,7 @@ ENTRYPOINT ["python", "/opt/scribe/document_conversion.py"]
 FROM document-base AS runtime
 ARG PIP_INDEX_URL
 WORKDIR /app
-# 维护命令使用原生数据库客户端导出和还原，运行进程只持有 DML 账号。
+# 维护命令使用原生数据库客户端成对备份和恢复产品数据。
 RUN apt-get update && apt-get install -y --no-install-recommends mariadb-client \
     && rm -rf /var/lib/apt/lists/*
 # 随源码交付固定版本，构建不访问GitHub；仍核验上游哈希。路径仅属于容器。
@@ -48,8 +48,7 @@ COPY python/ ./python/
 COPY .claude/ ./.claude/
 COPY .mcp.json ./
 COPY --chown=10001:10001 --chmod=0400 config/application.production.yml ./config/application.yml
-# Fixed /app paths are container-scoped; deployment helpers run from this image.
-COPY deploy/entrypoint.py deploy/storage_backup.py deploy/smoke.py deploy/acr-deploy.sh ./deploy/
+COPY deploy/entrypoint.py deploy/image_startup.py deploy/storage_backup.py deploy/smoke.py ./deploy/
 # 镜像中的所有 Python 入口使用容器端口、数据卷和工具路径的默认值。
 RUN touch python/runtime/.runtime-image && chmod 0500 /app/config \
     && mkdir -p /app/.scribe-runs/claude-config && chown -R scribe:scribe /app/.scribe-runs
@@ -65,4 +64,4 @@ COPY deploy/ ./deploy/
 COPY config/*.example.yml config/*.production.yml ./config/
 RUN python -m unittest discover -s python/tests -t python -p 'test_*.py'
 RUN python -m unittest discover -s deploy -p 'test_*.py' \
-    && sh -n deploy/build.sh && sh -n deploy/deploy.sh && sh -n deploy/acr-deploy.sh
+    && sh -n deploy/build.sh && sh -n deploy/deploy.sh
