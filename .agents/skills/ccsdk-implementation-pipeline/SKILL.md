@@ -15,6 +15,7 @@ This is a repository-scoped Codex development workflow. It does not define a Run
 
 ## Choose the implementation path
 
+- Before choosing, compare viable approaches with the existing project workflow, architecture boundaries, acceptance oracle, relevant CI, and publishing steps. Resolve conflicts against the authoritative project documents, prefer the smallest approach that fits, and surface any conflict that changes scope or release target before implementation.
 - Every requested feature implementation or fix must be carried out in a new ordinary Codex conversation created by the managing conversation. The managing conversation tracks it by thread ID and reviews and integrates its result. The implementation conversation is a peer task, not a child agent; a subagent must not replace it.
 - If one approach is clearly best, have the new conversation implement it in the project's local/shared workspace without creating a new branch or worktree.
 - If multiple materially viable approaches remain, create a separate ordinary Codex conversation and worktree for each approach. The managing conversation tracks them by thread ID, compares results, and integrates the selected implementation.
@@ -25,7 +26,8 @@ This is a repository-scoped Codex development workflow. It does not define a Run
 - Follow the repository's ownership and security boundaries. Treat the linked project documents as authoritative and do not restate their product or deployment rules in this Skill.
 - Run the relevant tests and CI for the changed area. For Python Runtime changes, use the repository's `npm test`; use deployment checks for deployment changes. A passing unit test does not prove a real model, authorization, or document result.
 - If acceptance criteria include a user-visible page, state, or workflow, sign in to the target test environment in Codex's in-app browser and check those criteria, even when the code change is backend-only. Follow [the test-environment and login entry](../../../deploy/README.md#测试环境与登录入口). Mark browser verification not applicable only when no page can exercise the criteria; explain why and use the relevant API or tests as the oracle instead.
-- Before completion, inspect the final diff and staged file list, report verification evidence and any requirement gaps, then create the required local Git commit containing only this task. Do not overwrite, stage, or commit unrelated user changes.
+- After validation, remove temporary plans, test/validation outputs, generated files, and extra worktrees created by this task once they are no longer needed. Verify each cleanup target was created by this task; preserve preexisting user files and resources belonging to other tasks. Keep final deliverables and requested artifacts, and keep added architecture and documentation minimal.
+- Then inspect the final diff and staged file list, report verification evidence and any requirement gaps, and create the required local Git commit containing only this task. Do not overwrite, stage, or commit unrelated user changes.
 
 ## Codeup release path
 
