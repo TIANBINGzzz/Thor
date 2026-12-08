@@ -1,6 +1,6 @@
 ---
 name: ccsdk-implementation-pipeline
-description: Use when implementing, debugging, reviewing, or validating code, documents, or deployment assets in the CCSDKScribe repository; follow this repository's implementation and release workflow.
+description: Use when implementing, debugging, reviewing, or validating changes in the CCSDKScribe repository.
 ---
 
 # CCSDKScribe implementation pipeline
@@ -15,22 +15,23 @@ This is a repository-scoped Codex development workflow. It does not define a Run
 
 ## Choose the implementation path
 
-- Compare the materially viable approaches. If one is clearly best against the existing architecture and acceptance criteria, implement it in the current conversation and branch; do not create a comparison branch or worktree by default.
-- If multiple materially viable approaches remain, use separate ordinary Codex conversations and worktrees to compare implementations. The managing conversation creates and tracks each peer conversation by thread ID, then reviews and integrates the result. These are peer tasks, not child agents; do not substitute subagents for a requested ordinary Codex conversation.
+- Every requested feature implementation or fix must be carried out in a new ordinary Codex conversation created by the managing conversation. The managing conversation tracks it by thread ID and reviews and integrates its result. The implementation conversation is a peer task, not a child agent; a subagent must not replace it.
+- If one approach is clearly best, have the new conversation implement it in the project's local/shared workspace without creating a new branch or worktree.
+- If multiple materially viable approaches remain, create a separate ordinary Codex conversation and worktree for each approach. The managing conversation tracks them by thread ID, compares results, and integrates the selected implementation.
 - Keep the change focused. Do not add explanatory documents when code, tests, or a concise link can express the required knowledge.
 
 ## Implement and verify
 
 - Follow the repository's ownership and security boundaries. Treat the linked project documents as authoritative and do not restate their product or deployment rules in this Skill.
 - Run the relevant tests and CI for the changed area. For Python Runtime changes, use the repository's `npm test`; use deployment checks for deployment changes. A passing unit test does not prove a real model, authorization, or document result.
-- For observable page or interaction changes, sign in to the target test environment in Codex's in-app browser and check the agreed criteria. Follow [the test-environment and login entry](../../../deploy/README.md#测试环境与登录入口). If no relevant page can be operated, state that browser verification does not apply and use the appropriate tests or API oracle instead.
+- If acceptance criteria include a user-visible page, state, or workflow, sign in to the target test environment in Codex's in-app browser and check those criteria, even when the code change is backend-only. Follow [the test-environment and login entry](../../../deploy/README.md#测试环境与登录入口). Mark browser verification not applicable only when no page can exercise the criteria; explain why and use the relevant API or tests as the oracle instead.
 - Before completion, inspect the final diff and staged file list, report verification evidence and any requirement gaps, then create the required local Git commit containing only this task. Do not overwrite, stage, or commit unrelated user changes.
 
 ## Codeup release path
 
-When a task calls for an ordinary Cloud Effect release, use the repository's existing Codeup development snapshot path, `scripts/publish-codeup.py`, which targets `dev`. Read its latest release metadata and the current product version before selecting the next version; if the release baseline cannot be established, state that gap instead of inventing a version. Apply the project's version rule: fixes increment patch, features increment the middle component and reset patch to `1`, and major changes increment the major component. Set `--version` and `--product-version` to the same selected `vX.Y.Z` and write a specific, accurate `--changes` summary; pass all three explicitly instead of relying on the publisher's placeholder defaults.
+After an ordinary feature or fix passes its checks, completing the task includes the default Codeup development snapshot push unless the user explicitly excludes remote publishing. Use the repository's existing `scripts/publish-codeup.py` path, which publishes to `dev`; do not wait for a separate release request. Read the latest dev release metadata and current product version before selecting the next version. If the release baseline cannot be established, state that gap instead of inventing a version. Apply the project's version rule: fixes increment patch, features increment the middle component and reset patch to `1`, and major changes increment the major component. Set `--version` and `--product-version` to the same selected `vX.Y.Z` and write a specific, accurate `--changes` summary; pass all three explicitly instead of relying on the publisher's placeholder defaults.
 
-Commit the source changes first; the publisher requires a clean worktree. After the required checks pass and the source commit is ready, show the following in the current conversation, with identical version values:
+Commit the source changes first; the publisher requires a clean worktree. After local checks pass and the source commit is ready, show the following in the current conversation, with identical version values, then invoke the publisher with `--push`:
 
 ```text
 版本编号:[vX.Y.Z]
@@ -38,7 +39,7 @@ Commit the source changes first; the publisher requires a clean worktree. After 
 更新内容：<本次更新摘要>
 ```
 
-For this ordinary `dev` snapshot, proceed with the authorized push after showing the details; do not ask for a duplicate confirmation. Follow [the deployment release and push checks](../../../deploy/README.md#推送前的文档检查), including the publisher's checks. A `dev` snapshot push does not deploy the main Flow. Use the main Flow only when the user explicitly requests it; the user may trigger it themselves or explicitly ask for that separate deployment.
+For this ordinary `dev` snapshot, proceed with the push after showing the details; do not ask for duplicate confirmation. The publisher runs its release checks before pushing; if a check fails, fix the issue and rerun it. Follow [the deployment release and push checks](../../../deploy/README.md#推送前的文档检查). A `dev` snapshot push does not deploy the main Flow. Use the main Flow only when the user explicitly requests it; the user may trigger it themselves or explicitly ask for that separate deployment.
 
 Pass the selected values to the existing publisher, for example: `python scripts/publish-codeup.py --version vX.Y.Z --product-version vX.Y.Z --changes "<本次更新摘要>" --push`.
 

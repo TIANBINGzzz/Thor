@@ -133,7 +133,7 @@ MySQL `settings/runtime` 的 `value.observability.enabled` 控制采集，重启
 
 ## 推送前的文档检查
 
-- 每次 Codeup 开发快照推送前，先在当前会话展示版本编号、产品版本和更新内容，使用以下三行格式且版本号保持一致。按当前 dev 发布信息和[实现流水线 Skill](../.agents/skills/ccsdk-implementation-pipeline/SKILL.md)选定版本，并向 `scripts/publish-codeup.py` 显式传入版本及更新说明；通过发布检查后直接推送到既有 `dev`，不再等待重复确认。
+- 普通功能或修复通过检查后，默认提交源码并发布 Codeup `dev` 开发快照；用户明确排除远程发布时除外。提交后，在当前会话展示版本编号、产品版本和更新内容，使用以下三行格式且版本号保持一致。按当前 dev 发布信息和[实现流水线 Skill](../.agents/skills/ccsdk-implementation-pipeline/SKILL.md)选定版本，向 `scripts/publish-codeup.py` 显式传入版本及更新说明；发布检查通过后直接推送，不再等待重复确认。
 
   ```text
   版本编号:[vX.Y.Z]
