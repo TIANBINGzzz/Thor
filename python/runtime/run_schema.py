@@ -166,6 +166,26 @@ def check_run_database(path: str | Path) -> int:
         return _require_current(db)
 
 
+def run_upgrade_required(path: str | Path) -> bool:
+    """只读判断 RunStore 是否缺失或处于可升级的已知版本。"""
+    target = _file_path(path)
+    if not target.exists():
+        return True
+    if not target.is_file():
+        raise RuntimeError('RunStore SQLite database path is not a file')
+    with closing(sqlite3.connect(target.as_uri() + '?mode=ro', uri=True, timeout=10)) as db:
+        version = _version(db)
+        if version == RUN_DATABASE_VERSION:
+            _require_current(db)
+            return False
+        if version == 0:
+            _check_v1_layout(db, legacy=True)
+        else:
+            _, check = _MIGRATIONS[version - 1]
+            check(db)
+        return True
+
+
 def upgrade_run_database(path: str | Path) -> int:
     """显式建立新库，或将已知无版本运行库原子升级。返回已提交的版本。"""
     target = _file_path(path)

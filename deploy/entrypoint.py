@@ -42,9 +42,26 @@ def maintain(args):
         operation(database, volume, Path(args.directory), volume_name=args.volume_name)
 
 
+def report_migration_status():
+    """为部署器提供不暴露数据库地址、凭据或 revision 的只读迁移判定。"""
+    from runtime.application_config import load_application
+    from runtime.config_store import configure_store
+    from runtime.config_schema import config_upgrade_required
+    from runtime.run_schema import run_upgrade_required
+
+    document = load_application(None)
+    store = configure_store(document['config-database'])
+    config_pending = config_upgrade_required(store)
+    run_pending = run_upgrade_required(document['server']['run-db'])
+    pending = config_pending or run_pending
+    print('upgrade-required' if pending else 'up-to-date')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--check', action='store_true', help='只读核对数据库版本和启动配置')
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument('--check', action='store_true', help='只读核对数据库版本和启动配置')
+    checks.add_argument('--migration-status', action='store_true', help='只读判定数据库是否需要升级')
     commands = parser.add_subparsers(dest='action')
     for name in ('upgrade', 'backup', 'restore'):
         action = commands.add_parser(name)
@@ -54,9 +71,12 @@ def main():
             action.add_argument('--volume-name', required=True)
     args = parser.parse_args()
     if args.action:
-        if args.check:
-            parser.error('--check cannot be combined with a maintenance operation')
+        if args.check or args.migration_status:
+            parser.error('read-only checks cannot be combined with a maintenance operation')
         maintain(args)
+        return
+    if args.migration_status:
+        report_migration_status()
         return
     from runtime.bootstrap import initialize_runtime
     initialize_runtime()

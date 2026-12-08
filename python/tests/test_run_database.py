@@ -72,6 +72,25 @@ class RunDatabaseTests(unittest.TestCase):
         self.assertEqual(upgrade_run_database(missing), 1)
         self.assertEqual(missing.read_bytes(), before)
 
+    def test_upgrade_status_is_read_only_for_missing_legacy_current_and_future(self):
+        from runtime.run_schema import run_upgrade_required, upgrade_run_database
+
+        self.assertTrue(run_upgrade_required(self.path))
+        self.assertFalse(self.path.exists())
+        self.create_legacy()
+        before = self.path.read_bytes()
+        self.assertTrue(run_upgrade_required(self.path))
+        self.assertEqual(self.path.read_bytes(), before)
+
+        self.assertEqual(upgrade_run_database(self.path), 1)
+        self.assertFalse(run_upgrade_required(self.path))
+        with closing(sqlite3.connect(self.path)) as db:
+            db.execute('PRAGMA user_version = 41')
+        before = self.path.read_bytes()
+        with self.assertRaisesRegex(RuntimeError, 'unsupported RunStore SQLite version 41'):
+            run_upgrade_required(self.path)
+        self.assertEqual(self.path.read_bytes(), before)
+
     def test_explicit_upgrade_preserves_legacy_run_events_and_workspace(self):
         from runtime.run_schema import check_run_database, upgrade_run_database
         self.create_legacy()

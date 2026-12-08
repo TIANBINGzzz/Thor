@@ -231,6 +231,24 @@ class ConfigMigrationTests(unittest.TestCase):
             finally:
                 raw.set_authorizer(None)
 
+    def test_upgrade_status_is_read_only_and_rejects_unknown_revision(self):
+        from runtime.config_schema import config_upgrade_required, _version
+
+        self.assertTrue(config_upgrade_required(self.store))
+        self.assertEqual(inspect(self.engine).get_table_names(), [])
+
+        self.install_baseline()
+        self.assertTrue(config_upgrade_required(self.store))
+        with self.engine.connect() as db:
+            self.assertEqual(db.scalar(select(_version.c.version_num)), '0001_runtime_config')
+
+        self.assertEqual(self.upgrade(self.store), HEAD)
+        self.assertFalse(config_upgrade_required(self.store))
+        with self.engine.begin() as db:
+            db.execute(_version.update().values(version_num='9999_future'))
+        with self.assertRaisesRegex(RuntimeError, 'config_schema_revision_unknown'):
+            config_upgrade_required(self.store)
+
     def test_matching_unversioned_config_is_adopted_without_rewriting_private_values(self):
         self.install_baseline(versioned=False)
         ciphertext = select(TABLES['model_connections'].c.api_key)
