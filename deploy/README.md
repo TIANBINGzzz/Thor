@@ -133,13 +133,15 @@ MySQL `settings/runtime` 的 `value.observability.enabled` 控制采集，重启
 
 ## 推送前的文档检查
 
-- 每次远程推送前，先在当前会话告知版本编号、产品版本和更新内容，使用以下三行格式且版本号保持一致。用户明确要求“直接推送”时，告知后继续执行，不额外等待确认；否则先等用户确认发布说明。
+- 每次 Codeup 开发快照推送前，先在当前会话展示版本编号、产品版本和更新内容，使用以下三行格式且版本号保持一致。按当前 dev 发布信息和[实现流水线 Skill](../.agents/skills/ccsdk-implementation-pipeline/SKILL.md)选定版本，并向 `scripts/publish-codeup.py` 显式传入版本及更新说明；通过发布检查后直接推送到既有 `dev`，不再等待重复确认。
 
   ```text
   版本编号:[vX.Y.Z]
   产品版本:[vX.Y.Z]
   更新内容：<本次更新摘要>
   ```
+
+- main Flow 部署是独立路径，仅在用户明确要求时采用；由用户自行触发，或按用户明确要求执行。推送 Codeup `dev` 快照不触发也不替代 main Flow 部署。
 
 - 每次推送按[共享规则](../scripts/doc-review-rules.json)读取源仓库、触发路径和目标文档。始终验证提交中的[手册](../doc/user-manual.md)链接、1920×1080 JPG 及 [API 页](../doc/python-api.html#change-rules)链接和 JSON；命中路径表示需要复核，不等于界面或接口一定变化。
 - 命中时在触发提交或后续提交更新目标文档；若只是内部变化，在提交正文末尾另起一段写 `Docs-Manual: 具体原因` 或 `Docs-API: 具体原因`。两份都命中就分别说明。跨仓更新用 `Docs-Manual: updated <完整文档提交 SHA>`（API 同理），先把文档提交推到共享源码仓供 CI 检出。首次推送或无共同发布基线时，在候选提交末尾明确核对两份。
