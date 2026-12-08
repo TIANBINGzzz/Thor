@@ -259,6 +259,15 @@ class ConfigMigrationTests(unittest.TestCase):
         with self.engine.connect() as db:
             self.assertEqual(db.execute(ciphertext).scalars().all(), before)
 
+    def test_status_rejects_a_versioned_baseline_missing_a_table(self):
+        from runtime.config_schema import config_upgrade_required
+
+        self.install_baseline()
+        with self.engine.begin() as db:
+            db.exec_driver_sql('DROP TABLE runtime_mcp_server')
+        with self.assertRaisesRegex(RuntimeError, 'config_schema_partial'):
+            config_upgrade_required(self.store)
+
     def test_invalid_legacy_json_is_rejected_before_any_version_is_written(self):
         self.install_baseline(versioned=False)
         settings = TABLES['settings']

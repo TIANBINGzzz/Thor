@@ -170,31 +170,8 @@ def config_upgrade_required(store):
     """只读判断已知配置库是否落后于当前制品；不接管未知结构或 revision。"""
     scripts = ScriptDirectory.from_config(_alembic_config())
     head = _head(scripts)
-    baseline_revision = scripts.get_revision(BASELINE_REVISION).module
-    baseline = baseline_revision.schema
-    head_path = {revision.revision for revision in scripts.iterate_revisions(head, 'base')}
     with store.engine.connect() as db:
-        inspector = inspect(db)
-        tables = set(inspector.get_table_names())
-        views = set(inspector.get_view_names())
-        if VERSION_TABLE not in tables:
-            if (tables | views) & _legacy_names:
-                raise RuntimeError('config_schema_legacy_unsupported: 请先核对旧配置库结构')
-            if views & (baseline.tables.keys() | {VERSION_TABLE}):
-                raise RuntimeError('config_schema_table_conflict: 配置表名称已被视图占用')
-            product_tables = tables & baseline.tables.keys()
-            if not product_tables:
-                return True
-            if baseline.tables.keys() - tables:
-                raise RuntimeError('config_schema_partial: 配置表不完整，请先核对备份')
-            _check_structure(db, baseline)
-            _check_existing_data(store, db, baseline_revision)
-            return True
-
-        _check_structure(db, _version.metadata)
-        current = _read_revision(db, head)
-        if not _known_revision(scripts, current) or current not in head_path:
-            raise RuntimeError(f'config_schema_revision_unknown: current=unknown target={head}，请核对镜像或备份')
+        current, _ = _inspect_revision(store, db, scripts, head)
         return current != head
 
 
@@ -233,7 +210,8 @@ def _check_existing_data(store, db, legacy_revision=None):
         raise RuntimeError('config_schema_data_incompatible: 请核对加密密钥、JSON 配置和关联后重试') from None
 
 
-def _prepare_revision(store, db, config, scripts, head):
+def _inspect_revision(store, db, scripts, head):
+    """返回当前 revision 及是否为可接管的无版本基线。"""
     baseline_revision = scripts.get_revision(BASELINE_REVISION).module
     baseline = baseline_revision.schema
     inspector = inspect(db)
@@ -254,12 +232,18 @@ def _prepare_revision(store, db, config, scripts, head):
     elif current == BASELINE_REVISION or (current is None and tables & baseline.tables.keys()):
         expected = baseline
     else:
-        return current
+        return current, False
     if expected.tables.keys() - tables:
         raise RuntimeError('config_schema_partial: 配置表不完整，请核对备份后恢复')
     _check_structure(db, expected)
     if current is None:
         _check_existing_data(store, db, baseline_revision if head != BASELINE_REVISION else None)
+    return current, current is None
+
+
+def _prepare_revision(store, db, config, scripts, head):
+    current, adopt_baseline = _inspect_revision(store, db, scripts, head)
+    if adopt_baseline:
         command.stamp(config, BASELINE_REVISION)
         return BASELINE_REVISION
     return current

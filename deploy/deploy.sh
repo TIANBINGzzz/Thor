@@ -31,8 +31,17 @@ if [ -n "$initial_config_file" ]; then
     esac
 fi
 # Prevent two host deployment jobs from replacing the same service concurrently.
-exec 9>"${CCSDK_DEPLOY_LOCK_FILE:-$config_directory/deploy.lock}"
+lock_file=${CCSDK_DEPLOY_LOCK_FILE:-$config_directory/deploy.lock}
+exec 9>"$lock_file"
 flock -n 9 || { echo 'Another deployment is running.' >&2; exit 1; }
+pending_file="$lock_file.migration-pending"
+if [ -e "$pending_file" ]; then
+    pending_backup=$(cat "$pending_file")
+    [ "$#" -eq 2 ] && [ "$1" = restore ] && [ "$(cd "$2" && pwd -P)" = "$pending_backup" ] || {
+        echo "A previous migration requires deploy.sh restore with $pending_backup." >&2
+        exit 1
+    }
+fi
 if [ -n "${CCSDK_RELEASE_DIRECTORY:-}" ]; then
     release_directory=$(cd "$CCSDK_RELEASE_DIRECTORY" && pwd -P)
     (cd "$release_directory" && sha256sum --check --status SHA256SUMS)
@@ -50,8 +59,26 @@ fi
 docker image inspect "$CCSDK_IMAGE" >/dev/null
 
 compose() { docker compose -f compose.yaml "$@"; }
+if [ "$#" -eq 0 ]; then
+    migration_status=$(compose run --rm -T --no-deps --pull never runtime --migration-status)
+    case "$migration_status" in
+        up-to-date)
+            echo 'Database schema is current; skipping automatic maintenance.' ;;
+        upgrade-required)
+            backup_root=${CCSDK_MIGRATION_BACKUP_ROOT:-$config_directory/migration-backups}
+            mkdir -p "$backup_root"
+            backup_root=$(cd "$backup_root" && pwd -P)
+            backup_directory=$(mktemp -d "$backup_root/auto.XXXXXXXX")
+            echo "Database schema upgrade required; paired backup: $backup_directory"
+            set -- upgrade "$backup_directory" ;;
+        *)
+            echo 'Invalid migration status from Runtime image.' >&2
+            exit 1 ;;
+    esac
+fi
 storage() {
-    [ -z "$(docker ps -q --filter "volume=$data_volume")" ] || {
+    writers=$(docker ps -q --filter "volume=$data_volume") || return 1
+    [ -z "$writers" ] || {
         echo 'The data volume is still in use by a running container.' >&2; return 1;
     }
     compose run --rm -T --no-deps --pull never --user 0:0 \
@@ -93,6 +120,7 @@ if [ "$#" -gt 0 ]; then
         fi
         compose stop runtime
         storage restore
+        rm -f -- "$pending_file"
         if [ -z "$previous_image" ]; then echo 'Restored the pre-installation state.'; exit 0; fi
         export CCSDK_IMAGE="$previous_image"
         export CCSDK_APPLICATION_FILE="${CCSDK_ROLLBACK_APPLICATION_FILE:-$CCSDK_APPLICATION_FILE}"
@@ -116,6 +144,8 @@ if [ "$#" -gt 0 ]; then
             if [ "$was_running" = true ]; then compose start runtime; fi
             exit 0
         fi
+        printf '%s\n' "$backup_directory" > "$pending_file.tmp"
+        mv -- "$pending_file.tmp" "$pending_file"
         echo "Backup complete: $backup_directory. To recover, run deploy.sh restore with that directory."
         compose run --rm -T --no-deps --pull never runtime upgrade < "$initial_config_file"
     fi
@@ -123,7 +153,7 @@ fi
 
 set -- -f compose.yaml
 docker compose "$@" config --quiet
-docker compose "$@" run --rm --no-deps --pull never runtime --check
+docker compose "$@" run --rm -T --no-deps --pull never runtime --check
 docker compose "$@" up -d --force-recreate --wait --wait-timeout 120 --pull never runtime
 container_id=$(docker compose "$@" ps -q runtime)
 [ -n "$container_id" ] || { echo 'Runtime container was not created.' >&2; exit 1; }
@@ -138,4 +168,5 @@ if [ "${CCSDK_SMOKE_TEST:-0}" = 1 ]; then
         --tenant "${CCSDK_SMOKE_TENANT:?Set an explicit smoke test identity}" \
         --domain-name "${CCSDK_SMOKE_DOMAIN_NAME:?Set the smoke test school domain}"
 fi
+rm -f -- "$pending_file"
 echo 'Deployment healthy. Java file authorization and business data acceptance remain separate checks.'

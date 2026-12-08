@@ -49,7 +49,7 @@ COPY .claude/ ./.claude/
 COPY .mcp.json ./
 COPY --chown=10001:10001 --chmod=0400 config/application.production.yml ./config/application.yml
 # Fixed /app paths are container-scoped; deployment helpers run from this image.
-COPY deploy/entrypoint.py deploy/storage_backup.py deploy/smoke.py ./deploy/
+COPY deploy/entrypoint.py deploy/storage_backup.py deploy/smoke.py deploy/acr-deploy.sh ./deploy/
 # 镜像中的所有 Python 入口使用容器端口、数据卷和工具路径的默认值。
 RUN touch python/runtime/.runtime-image && chmod 0500 /app/config \
     && mkdir -p /app/.scribe-runs/claude-config && chown -R scribe:scribe /app/.scribe-runs
@@ -64,4 +64,5 @@ FROM runtime AS test
 COPY deploy/ ./deploy/
 COPY config/*.example.yml config/*.production.yml ./config/
 RUN python -m unittest discover -s python/tests -t python -p 'test_*.py'
-RUN python -m unittest discover -s deploy -p 'test_*.py' && sh -n deploy/build.sh && sh -n deploy/deploy.sh
+RUN python -m unittest discover -s deploy -p 'test_*.py' \
+    && sh -n deploy/build.sh && sh -n deploy/deploy.sh && sh -n deploy/acr-deploy.sh
