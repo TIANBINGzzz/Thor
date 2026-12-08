@@ -92,7 +92,8 @@ class ExecutionEntryTests(unittest.TestCase):
                     base_url='https://image.test', api_key='test', model='test')),
                 ('charts', 'tools.mermaid', create_chart_server),
                 ('web', 'tools.web_search', lambda: create_web_server(
-                    base_url='https://web.test', api_key='test', model='test')),
+                    endpoint='https://web.test/api/v1/services/aigc/multimodal-generation/generation',
+                    api_key='test', model='test')),
             )
             for ref, module, create in cases:
                 with self.subTest(ref=ref), patch(module + '.create_sdk_mcp_server',

@@ -12,7 +12,8 @@ KNOWLEDGE = {
     'ref': 'k1', 'libraryName': '手册', 'documentTitle': '操作说明', 'excerpt': '操作步骤',
     'excerptTruncated': False, 'sources': [], 'moreLocations': 0,
 }
-WEB = {'ref': 'w1', 'kind': 'web', 'title': '公告', 'url': 'https://example.org/news'}
+WEB = {'ref': 'w1', 'kind': 'web', 'title': '公告', 'url': 'https://example.org/news',
+       'siteName': '示例新闻', 'icon': 'https://example.org/favicon.svg', 'index': 2, 'pageAge': '2026-12-01'}
 
 
 def sources(kind, *items):

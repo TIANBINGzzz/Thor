@@ -11,8 +11,21 @@ from runtime.tool_catalog import TOOL_CATALOG
 from tools.web_search import search_web, create_web_server, provide_tool
 
 
+NATIVE_URL = 'https://example.maas.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation'
+
+
+def dashscope_sse(*frames):
+    body = ''.join(f'id:{i}\nevent:result\n:HTTP_STATUS/200\ndata: {json.dumps(frame, ensure_ascii=False)}\n\n'
+                   for i, frame in enumerate(frames, 1))
+    return httpx.Response(200, headers={'content-type': 'text/event-stream;charset=utf-8'}, content=body)
+
+
+def sources_frame(*sources):
+    return {'output': {'search_info': {'search_results': list(sources)}}}
+
+
 def attached_web_tool(run_state, source_sink):
-    settings = {'baseUrl': 'https://example.maas.aliyuncs.com/apps/anthropic', 'apiKey': 'model-secret'}
+    settings = {'baseUrl': 'https://example.maas.aliyuncs.com/api/v1', 'apiKey': 'model-secret'}
     with patch('tools.web_search.deployment_section', return_value=settings), \
             patch('tools.web_search.create_sdk_mcp_server', side_effect=lambda name, **kw: kw['tools'][0]):
         _, tool = provide_tool(TOOL_CATALOG.resolve('web'), {
@@ -24,25 +37,24 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_model_and_public_event_agree_on_verified_source_before_tool_returns(self):
         events = []
         tool = attached_web_tool({}, events.append)
-        response = {'content': [
-            {'type': 'server_tool_use', 'id': 's1', 'name': 'web_search'},
-            {'type': 'web_search_tool_result', 'tool_use_id': 'other', 'content': [
-                {'type': 'web_search_result', 'url': 'https://unverified.test'}]},
-            {'type': 'web_search_tool_result', 'tool_use_id': 's1', 'content': [
-                {'type': 'web_search_result', 'url': 'file:///not-a-web-source'},
-                {'type': 'web_search_result', 'url': 'https://user:private@example.org/a'},
-                {'type': 'web_search_result', 'url': 'https://example.org:broken/port'},
-                {'type': 'web_search_result', 'url': 'https://example.org/a\nb'},
-                {'type': 'web_search_result', 'url': 'https://example.org/policy', 'title': '政策原文',
-                 'page_age': '2026-09-22', 'encrypted_content': 'upstream-only'}]},
-            {'type': 'text', 'text': '搜索摘要，含未核验链接 https://summary-link.test'},
-        ]}
-        client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json=response)))
+        response = dashscope_sse(
+            sources_frame(
+                {'url': 'file:///not-a-web-source'},
+                {'url': 'https://user:private@example.org/a'},
+                {'url': 'https://example.org:broken/port'},
+                {'url': 'https://example.org/a\nb'},
+                {'url': 'https://example.org/policy', 'title': '政策原文', 'site_name': '教育部',
+                 'icon': 'https://example.org/logo.svg', 'index': 3,
+                 'page_age': '2026-09-22', 'encrypted_content': 'upstream-only'},
+            ),
+            {'output': {'choices': [{'message': {'content': [{'text': '搜索摘要'}]}}]}},
+        )
+        client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: response))
         with patch('tools.web_search.httpx.AsyncClient', return_value=client):
             result = await tool.handler({'queries': ['本轮检索词']})
 
         expected = {'ref': 'w1', 'kind': 'web', 'title': '政策原文', 'url': 'https://example.org/policy',
-                    'pageAge': '2026-09-22'}
+                    'siteName': '教育部', 'icon': 'https://example.org/logo.svg', 'index': 3, 'pageAge': '2026-09-22'}
         self.assertEqual(events, [{'type': 'web.sources', 'payload': {'items': [expected]}}])
         group = json.loads(result['content'][0]['text'])['results'][0]
         self.assertEqual(group['sources'], [{**expected, 'citation': '[^w1]'}])
@@ -53,9 +65,14 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         run_state, events = {}, []
         first = attached_web_tool(run_state, events.append)
         second = attached_web_tool(run_state, events.append)
+        positions = {'甲': 3, '乙': 8, '丙': 4, '丁': None}
+
         async def search(query, **kwargs):
             await asyncio.sleep(0)
-            return {'summary': '摘要', 'sources': [{'title': query, 'url': 'https://example.org/shared'}]}
+            item = {'title': query, 'url': 'https://example.org/shared'}
+            if positions[query] is not None:
+                item['index'] = positions[query]
+            return {'summary': '摘要', 'sources': [item]}
 
         with patch('tools.web_search.search_web', side_effect=search):
             results = await asyncio.gather(first.handler({'queries': ['甲', '乙']}), second.handler({'queries': ['丙']}))
@@ -64,10 +81,15 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         snapshots = events[0]['payload']['items']
         self.assertEqual(len(snapshots), 1)
         self.assertEqual(snapshots[0]['ref'], 'w1')
+        self.assertEqual(snapshots[0]['index'], positions[snapshots[0]['title']])
         self.assertNotIn('pageAge', snapshots[0])
         for result in results:
             for group in json.loads(result['content'][0]['text'])['results']:
-                self.assertEqual(group['sources'], [{**snapshots[0], 'citation': '[^w1]'}])
+                expected = {**snapshots[0], 'citation': '[^w1]'}
+                expected.pop('index')
+                if positions[group['query']] is not None:
+                    expected['index'] = positions[group['query']]
+                self.assertEqual(group['sources'], [expected])
 
     async def test_new_source_events_split_at_twenty_and_next_run_starts_at_one(self):
         events = []
@@ -127,16 +149,14 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 requests = []
                 def respond(request):
                     requests.append(json.loads(request.content))
-                    return httpx.Response(200, json={'content': [
-                        {'type':'server_tool_use','id':'search-1','name':'web_search'},
-                        {'type':'web_search_tool_result','tool_use_id':'search-1','content':[
-                            {'type':'web_search_result','title':'公开来源','url':'https://example.org/source'}]},
-                        {'type':'thinking','thinking':'private-reasoning'},
-                        {'type':'text','text':'简短摘要'},
-                    ]})
+                    return dashscope_sse(
+                        sources_frame({'title': '公开来源', 'url': 'https://example.org/source'}),
+                        {'output': {'choices': [{'message': {'content': [], 'reasoning_content': 'private-reasoning'}}]}},
+                        {'output': {'choices': [{'message': {'content': [{'text': '简短摘要'}]}}]}},
+                    )
                 client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
                 with patch('tools.web_search.create_sdk_mcp_server') as create:
-                    create_web_server(base_url='https://provider.test', api_key='secret', model='qwen')
+                    create_web_server(endpoint=NATIVE_URL, api_key='secret', model='qwen')
                     tool = create.call_args.kwargs['tools'][0]
                     schema = tool.input_schema
                     self.assertEqual(schema['properties']['thinking']['type'], 'boolean')
@@ -148,7 +168,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                     with patch('tools.web_search.httpx.AsyncClient', return_value=client):
                         result = await tool.handler(arguments)
                 self.assertFalse(result.get('isError'), result)
-                self.assertEqual(requests[0]['thinking'], {'type':'enabled' if switch else 'disabled'})
+                self.assertIs(requests[0]['parameters']['enable_thinking'], bool(switch))
                 content = json.loads(result['content'][0]['text'])
                 self.assertEqual(content['results'][0]['summary'], '简短摘要')
                 self.assertEqual(len(content['results'][0]['sources']), 1)
@@ -156,7 +176,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mcp_batches_distinct_queries_concurrently_and_keeps_results_grouped(self):
         with patch('tools.web_search.create_sdk_mcp_server') as create:
-            create_web_server(base_url='https://provider.test', api_key='secret', model='qwen')
+            create_web_server(endpoint=NATIVE_URL, api_key='secret', model='qwen')
         tool = create.call_args.kwargs['tools'][0]
         started = []
         both_started = asyncio.Event()
@@ -166,8 +186,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
             if len(started) == 2:
                 both_started.set()
             await asyncio.wait_for(both_started.wait(), timeout=1)
-            return {'summary': f'摘要:{query}', 'sources': [{'url': f'https://example.org/{query}'}],
-                    'searchRequests': 1}
+            return {'summary': f'摘要:{query}', 'sources': [{'url': f'https://example.org/{query}'}]}
 
         with patch('tools.web_search.search_web', side_effect=search):
             result = await tool.handler({'queries':['政策年份', '行业趋势']})
@@ -181,13 +200,13 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mcp_batch_preserves_success_when_one_query_fails(self):
         with patch('tools.web_search.create_sdk_mcp_server') as create:
-            create_web_server(base_url='https://provider.test', api_key='secret', model='qwen')
+            create_web_server(endpoint=NATIVE_URL, api_key='secret', model='qwen')
         tool = create.call_args.kwargs['tools'][0]
 
         async def search(query, **kwargs):
             if query == '无结果':
                 raise RuntimeError('该查询没有可核验来源')
-            return {'summary': '有来源', 'sources': [{'url': 'https://example.org/ok'}], 'searchRequests': 1}
+            return {'summary': '有来源', 'sources': [{'url': 'https://example.org/ok'}]}
 
         with patch('tools.web_search.search_web', side_effect=search):
             result = await tool.handler({'queries':['有结果', '无结果']})
@@ -205,16 +224,15 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
 
         async def record_search(query, **kwargs):
             calls.append(query)
-            return {'summary': query, 'sources': [{'url': f'https://example.org/{query}'}],
-                    'searchRequests': 1}
+            return {'summary': query, 'sources': [{'url': f'https://example.org/{query}'}]}
 
         with patch('tools.web_search.create_sdk_mcp_server') as create, \
                 patch('tools.web_search.search_web', side_effect=record_search):
-            create_web_server(base_url='https://provider.test', api_key='secret',
+            create_web_server(endpoint=NATIVE_URL, api_key='secret',
                               model='qwen', run_state=run_state)
             first_tool = create.call_args.kwargs['tools'][0]
             first = await first_tool.handler({'queries': queries[:8]})
-            create_web_server(base_url='https://provider.test', api_key='secret',
+            create_web_server(endpoint=NATIVE_URL, api_key='secret',
                               model='qwen', run_state=run_state)
             second_tool = create.call_args.kwargs['tools'][0]
             second = await second_tool.handler({'queries': queries[8:]})
@@ -229,7 +247,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
     async def test_concurrent_batches_cannot_exceed_run_search_budget(self):
         run_state = {}
         with patch('tools.web_search.create_sdk_mcp_server') as create:
-            create_web_server(base_url='https://provider.test', api_key='secret', model='qwen',
+            create_web_server(endpoint=NATIVE_URL, api_key='secret', model='qwen',
                               run_state=run_state)
         tool = create.call_args.kwargs['tools'][0]
         calls = []
@@ -237,8 +255,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
         async def search(query, **kwargs):
             calls.append(query)
             await asyncio.sleep(0)
-            return {'summary': query, 'sources': [{'url': f'https://example.org/{query}'}],
-                    'searchRequests': 1}
+            return {'summary': query, 'sources': [{'url': f'https://example.org/{query}'}]}
 
         with patch('tools.web_search.search_web', side_effect=search):
             batches = await asyncio.gather(
@@ -253,7 +270,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mcp_batch_rejects_duplicate_or_more_than_ten_queries(self):
         with patch('tools.web_search.create_sdk_mcp_server') as create:
-            create_web_server(base_url='https://provider.test', api_key='secret', model='qwen')
+            create_web_server(endpoint=NATIVE_URL, api_key='secret', model='qwen')
         tool = create.call_args.kwargs['tools'][0]
         invalid = [
             {'queries':[' same ', 'same']},
@@ -271,7 +288,7 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_mcp_rejects_non_boolean_thinking_and_budget_overrides(self):
         with patch('tools.web_search.create_sdk_mcp_server') as create:
-            create_web_server(base_url='https://provider.test', api_key='secret', model='qwen')
+            create_web_server(endpoint=NATIVE_URL, api_key='secret', model='qwen')
         tool = create.call_args.kwargs['tools'][0]
         invalid = [{'queries':['q'],'thinking':value} for value in ('false', 0, 1, None, {}, [])]
         invalid += [{'queries':['q'],'thinking':True,'max_tokens':999999}, {'thinking':True}]
@@ -281,52 +298,60 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(result.get('isError'))
                 client.assert_not_called()
 
-    async def test_native_search_uses_client_marker_and_only_returns_verified_sources(self):
+    async def test_dashscope_native_sse_returns_site_icon_index_and_summary(self):
         requests = []
+
         def respond(request):
             requests.append(request)
-            return httpx.Response(200, json={'content': [
-                {'type': 'server_tool_use', 'id': 'search-1', 'name': 'web_search'},
-                {'type': 'web_search_tool_result', 'tool_use_id': 'search-1', 'content': [
-                    {'type': 'web_search_result', 'title': '官方文档', 'url': 'https://help.aliyun.com/zh/model-studio/web-search',
-                     'encrypted_content': 'omit-this'},
-                    {'type': 'web_search_result', 'title': '重复', 'url': 'https://help.aliyun.com/zh/model-studio/web-search'}]},
-                {'type': 'thinking', 'thinking': 'private-reasoning'},
-                {'type': 'text', 'text': '服务支持联网搜索。'},
-            ], 'usage': {'server_tool_use': {'web_search_requests': 1}}})
+            return dashscope_sse(
+                sources_frame(
+                    {'title': '政策原文', 'url': 'https://example.gov.cn/policy', 'index': 3,
+                     'icon': 'https://static.example.gov.cn/favicon.png', 'site_name': '教育部'},
+                    {'title': '原始报道', 'url': 'https://www.example.org/article', 'index': 4,
+                     'icon': 'javascript:alert(1)', 'site_name': ' 无 '},
+                ),
+                {'output': {'choices': [{'message': {'content': [{'text': '已找到'}]}, 'finish_reason': 'null'}]}},
+                sources_frame({'title': '重复条目', 'url': 'https://example.gov.cn/policy'}),
+                {'output': {'choices': [{'message': {'content': '政策原文。'}, 'finish_reason': 'stop'}]}},
+            )
+
         client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
         with patch('tools.web_search.httpx.AsyncClient', return_value=client):
-            result = await search_web('百炼联网搜索', base_url='https://provider.test/apps/anthropic',
-                                      api_key='model-secret', model='deepseek-v4.1-flash')
-        self.assertEqual(len(requests), 1)
-        request = requests[0]
-        self.assertEqual(request.url.path, '/apps/anthropic/v1/messages')
+            tool = attached_web_tool({}, None)
+            result = await tool.handler({'queries': ['公开政策'], 'thinking': True})
+
+        request, = requests
+        self.assertEqual(str(request.url), NATIVE_URL)
         self.assertEqual(request.headers['Authorization'], 'Bearer model-secret')
+        self.assertEqual(request.headers['X-DashScope-SSE'], 'enable')
+        self.assertNotIn('anthropic-version', request.headers)
         body = json.loads(request.content)
-        self.assertEqual(body['model'], 'deepseek-v4.1-flash')
-        self.assertEqual(body['system'][0]['text'], 'x-anthropic-billing-header: cc_entrypoint=cli;')
-        self.assertEqual(body['tools'][0]['name'], 'web_search')
-        self.assertEqual(body['tools'][0]['max_uses'], 1)
-        self.assertEqual(body['thinking'], {'type': 'disabled'})
-        self.assertEqual(result['searchRequests'], 1)
-        self.assertEqual(len(result['sources']), 1)
-        self.assertEqual(result['summary'], '服务支持联网搜索。')
-        for private in ('omit-this', 'private-reasoning', 'model-secret'):
-            self.assertNotIn(private, json.dumps(result))
+        self.assertEqual(body['model'], 'qwen')
+        self.assertEqual(body['input']['messages'][-1], {'role': 'user', 'content': [{'text': '公开政策'}]})
+        self.assertTrue(body['parameters']['enable_search'])
+        self.assertTrue(body['parameters']['enable_thinking'])
+        self.assertTrue(body['parameters']['incremental_output'])
+        self.assertTrue(body['parameters']['search_options']['forced_search'])
+        self.assertTrue(body['parameters']['search_options']['enable_source'])
+        self.assertEqual(body['parameters']['search_options']['search_strategy'], 'max')
+        group, = json.loads(result['content'][0]['text'])['results']
+        self.assertEqual(group['summary'], '已找到政策原文。')
+        self.assertEqual(group['sources'], [
+            {'ref': 'w1', 'citation': '[^w1]', 'kind': 'web', 'title': '政策原文',
+             'url': 'https://example.gov.cn/policy', 'siteName': '教育部', 'index': 3,
+             'icon': 'https://static.example.gov.cn/favicon.png'},
+            {'ref': 'w2', 'citation': '[^w2]', 'kind': 'web', 'title': '原始报道',
+             'url': 'https://www.example.org/article', 'siteName': 'example.org', 'index': 4},
+        ])
 
     async def test_placeholder_only_results_are_reported_as_unverified_to_agent(self):
         with patch('tools.web_search.create_sdk_mcp_server') as create:
-            create_web_server(base_url='https://provider.test', api_key='secret', model='qwen')
+            create_web_server(endpoint=NATIVE_URL, api_key='secret', model='qwen')
         tool = create.call_args.kwargs['tools'][0]
         for url in ('https://dashscope.aliyuncs.com/', 'https://dashscope.aliyuncs.com'):
             with self.subTest(url=url):
-                client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={
-                    'content': [
-                        {'type': 'server_tool_use', 'id': 'search-1', 'name': 'web_search'},
-                        {'type': 'web_search_tool_result', 'tool_use_id': 'search-1', 'content': [
-                            {'type': 'web_search_result', 'title': 'Search result', 'url': url}]},
-                        {'type': 'text', 'text': '没有找到可靠来源。'},
-                    ]})))
+                client = httpx.AsyncClient(transport=httpx.MockTransport(
+                    lambda _: dashscope_sse(sources_frame({'title': 'Search result', 'url': url}))))
                 with patch('tools.web_search.httpx.AsyncClient', return_value=client):
                     result = await tool.handler({'queries': ['公开政策原文']})
                 self.assertFalse(result.get('isError'))
@@ -334,50 +359,37 @@ class WebSearchTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('不能声称已经查证', payload['results'][0]['error'])
                 self.assertNotIn(url, result['content'][0]['text'])
 
-    async def test_mixed_results_keep_real_sources_and_available_page_dates(self):
-        client = httpx.AsyncClient(transport=httpx.MockTransport(lambda _: httpx.Response(200, json={
-            'content': [
-                {'type': 'server_tool_use', 'id': 'search-1', 'name': 'web_search'},
-                {'type': 'web_search_tool_result', 'tool_use_id': 'search-1', 'content': [
-                    {'type': 'web_search_result', 'title': 'Search result', 'url': 'https://dashscope.aliyuncs.com/'},
-                    {'type': 'web_search_result', 'title': '政策原文', 'url': 'https://example.gov.cn/policy',
-                     'page_age': '2025-09-22', 'encrypted_content': 'private-content'},
-                    {'type': 'web_search_result', 'title': 'Search result', 'url': 'https://example.org/article',
-                     'page_age': None},
-                ]},
-            ]})))
-        with patch('tools.web_search.httpx.AsyncClient', return_value=client):
-            result = await search_web('公开政策', base_url='https://provider.test', api_key='secret', model='qwen')
-        self.assertEqual(result['sources'], [
-            {'title': '政策原文', 'url': 'https://example.gov.cn/policy', 'page_age': '2025-09-22'},
-            {'title': 'Search result', 'url': 'https://example.org/article'},
-        ])
-
-    async def test_plain_text_or_unmatched_sources_are_not_successful_searches(self):
-        for content in ([{'type': 'text', 'text': '<tool_call>web_search</tool_call>'}],
-                        [{'type': 'web_search_tool_result', 'tool_use_id': 'unknown', 'content': [
-                            {'type': 'web_search_result', 'url': 'https://fake.test'}]}]):
-            with self.subTest(content=content):
+    async def test_text_or_extra_tool_info_cannot_substitute_for_web_sources(self):
+        for output in (
+                {'choices': [{'message': {'content': [{'text': '原文 https://fake.test'}]}}]},
+                {'search_info': {'search_results': [], 'extra_tool_info': [{'url': 'https://fake.test'}]}},
+        ):
+            with self.subTest(output=output):
                 client = httpx.AsyncClient(transport=httpx.MockTransport(
-                    lambda _: httpx.Response(200, json={'content': content})))
+                    lambda _: dashscope_sse({'output': output})))
                 with patch('tools.web_search.httpx.AsyncClient', return_value=client), self.assertRaisesRegex(RuntimeError, '来源'):
-                    await search_web('query', base_url='https://provider.test', api_key='secret', model='qwen')
+                    await search_web('query', endpoint=NATIVE_URL, api_key='secret', model='qwen')
 
     async def test_errors_are_sanitized_and_not_retried(self):
-        for response in (httpx.Response(401, text='private-key'), httpx.Response(200, text='private-invalid-json')):
+        for response in (
+                httpx.Response(401, text='private-key'),
+                httpx.Response(200, headers={'content-type': 'text/event-stream'}, text='data: private-invalid-json\n\n'),
+                dashscope_sse(sources_frame({'url': 'https://example.org/source'}),
+                              {'code': 'UpstreamError', 'message': 'private-upstream-error'}),
+        ):
             calls = []
             def respond(request):
                 calls.append(request)
                 return response
             client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
             with patch('tools.web_search.httpx.AsyncClient', return_value=client), self.assertRaises(RuntimeError) as caught:
-                await search_web('query', base_url='https://provider.test', api_key='secret', model='qwen')
+                await search_web('query', endpoint=NATIVE_URL, api_key='secret', model='qwen')
             self.assertNotIn('private', str(caught.exception))
             self.assertEqual(len(calls), 1)
 
     async def test_mcp_rejects_credentials_or_endpoint_in_tool_arguments(self):
         with patch('tools.web_search.create_sdk_mcp_server') as create:
-            create_web_server(base_url='https://provider.test', api_key='secret', model='qwen')
+            create_web_server(endpoint=NATIVE_URL, api_key='secret', model='qwen')
         tool = create.call_args.kwargs['tools'][0]
         with patch('tools.web_search.httpx.AsyncClient') as client:
             result = await tool.handler({'queries': ['query'], 'base_url': 'https://attacker.test'})
