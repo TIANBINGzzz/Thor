@@ -133,6 +133,14 @@ MySQL `settings/runtime` 的 `value.observability.enabled` 控制采集，重启
 
 ## 推送前的文档检查
 
+- 每次远程推送前，先在当前会话告知版本编号、产品版本和更新内容，使用以下三行格式且版本号保持一致。用户明确要求“直接推送”时，告知后继续执行，不额外等待确认；否则先等用户确认发布说明。
+
+  ```text
+  版本编号:[vX.Y.Z]
+  产品版本:[vX.Y.Z]
+  更新内容：<本次更新摘要>
+  ```
+
 - 每次推送按[共享规则](../scripts/doc-review-rules.json)读取源仓库、触发路径和目标文档。始终验证提交中的[手册](../doc/user-manual.md)链接、1920×1080 JPG 及 [API 页](../doc/python-api.html#change-rules)链接和 JSON；命中路径表示需要复核，不等于界面或接口一定变化。
 - 命中时在触发提交或后续提交更新目标文档；若只是内部变化，在提交正文末尾另起一段写 `Docs-Manual: 具体原因` 或 `Docs-API: 具体原因`。两份都命中就分别说明。跨仓更新用 `Docs-Manual: updated <完整文档提交 SHA>`（API 同理），先把文档提交推到共享源码仓供 CI 检出。首次推送或无共同发布基线时，在候选提交末尾明确核对两份。
 - 完整源码安装 Python 依赖后，用 `git config --local core.hooksPath .githooks` 启用推送前检查；前端保留 Husky，Java 使用同名钩子目录。前端与 Java 另设 `git config --local ccsdk.docsRepo <完整源码目录>`；CI 可用 `CCSDK_DOCS_REPO` 注入此目录，不需要 59 登录资料。Git 提供每个 ref 的新旧提交，检查涵盖本次推送的全部差异。
