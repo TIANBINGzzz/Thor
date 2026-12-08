@@ -17,6 +17,8 @@ import image_startup
 
 class DeploymentMaintenanceTests(unittest.TestCase):
     def setUp(self):
+        # 这组测试使用源码模式的目录，镜像模式由 ImageStartupTests 覆盖。
+        self.enterContext(patch('runtime.application_config.IN_RUNTIME_IMAGE', False))
         self.database = {
             'host': 'mysql.example', 'port': 3306, 'database': 'ccsdk',
             'username': 'existing-account', 'password': 'existing-password',
