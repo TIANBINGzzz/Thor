@@ -85,6 +85,7 @@
 ## 4. 使用回答与文件
 
 - **继续提问或反馈。** 回答下方可复制、重新回答、点赞或点踩。点踩后可在[反馈面板](images/user-manual/answer-feedback.jpg)写明原因；若有建议问题，点它即可继续。
+- **核对网页出处。** 联网搜索回答可能带有网页来源链接；需要核实时点击链接查看原文。
 - **预览、下载或收藏。** 等文件上传完成，按文件名和扩展名找到要用的卡片，再点「预览」核对或「下载」保存。[多文件回答示例](images/user-manual/message-steer.jpg) · [Word 正文预览](images/user-manual/document-preview.jpg)。图片也可预览、收藏或下载。
 - **从文件库找回。** 先在卡片上点星标「收藏」，再打开左侧「文件库」，按全部、文档或图片切换，用文件名、类型或时间筛选。未收藏的成果到原会话找；取消收藏只移出文件库，图片另可复制。\
   [![文件库按名称搜到刚收藏的签到须知，可双击预览](images/user-manual/file-library.jpg)](images/user-manual/file-library.jpg)
