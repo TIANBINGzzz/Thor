@@ -1,7 +1,9 @@
 """部署维护命令复用启动 YAML 中的 MySQL 账号。"""
 import io
+import hashlib
 import json
 import os
+import tarfile
 from contextlib import redirect_stdout
 from pathlib import Path
 import sys
@@ -61,7 +63,7 @@ class DeploymentMaintenanceTests(unittest.TestCase):
         backup.assert_called_once_with(self.database, root / '.scribe-runs', root / 'backup',
                                        volume_name='runs-volume')
         restore.assert_called_once_with(self.database, root / '.scribe-runs', root / 'restore',
-                                        volume_name='runs-volume')
+                                        volume_name='runs-volume', run_db=root / '.scribe-runs' / 'runs.sqlite')
 
     def test_migration_status_cli_reports_combined_mysql_and_sqlite_state(self):
         application = {'config-database': self.database,
@@ -99,13 +101,28 @@ class ImageStartupTests(unittest.TestCase):
         self.config_status = self.enterContext(patch('image_startup.config_upgrade_required', return_value=True))
         self.run_status = self.enterContext(patch('image_startup.run_upgrade_required', return_value=False))
 
-    def _snapshot(self, name, timestamp):
+    def _snapshot(self, name, timestamp, *, format=1):
         backup = image_startup.pending_marker(self.volume).parent / name
         storage = backup / 'storage'
         storage.mkdir(parents=True)
         (storage / 'database.sql').touch()
-        (storage / 'volume.tar').write_bytes(b'run data')
-        manifest = {'format': 1, 'target': '0' * 64, 'tables': [], 'sha256': '1' * 64}
+        archive = storage / 'volume.tar'
+        if format == 1:
+            archive.write_bytes(b'run data')
+        else:
+            with tarfile.open(archive, 'w') as tar:
+                tar.addfile(tarfile.TarInfo('runs.sqlite'))
+        tables = []
+        manifest = {'format': format, 'target': '0' * 64, 'tables': tables}
+        if format == 2:
+            manifest['run_db'] = 'runs.sqlite'
+            manifest_fields = [tables, manifest['run_db']]
+        else:
+            manifest_fields = tables
+        digest = hashlib.sha256(json.dumps(manifest_fields).encode())
+        for payload in ('database.sql', 'volume.tar'):
+            digest.update(hashlib.sha256((storage / payload).read_bytes()).digest())
+        manifest['sha256'] = digest.hexdigest()
         (storage / 'manifest.json').write_text(json.dumps(manifest), encoding='utf-8')
         os.utime(storage, (timestamp, timestamp))
         return backup
@@ -149,7 +166,7 @@ class ImageStartupTests(unittest.TestCase):
     def test_current_schema_prunes_old_and_interrupted_automatic_backups(self):
         newest = self._snapshot('auto.aaaaaaaa', 3)
         recent = self._snapshot('auto.mmmmmmmm', 2)
-        self._snapshot('auto.zzzzzzzz', 1)
+        oldest = self._snapshot('auto.zzzzzzzz', 1)
         root = newest.parent
         staged = root / 'auto.dddddddd' / '.storage-12345678'
         staged.mkdir(parents=True)
@@ -166,9 +183,9 @@ class ImageStartupTests(unittest.TestCase):
         self.config_status.return_value = False
 
         with image_startup.startup_storage(self.document, self.store, self.volume) as ready:
-            self.assertIsNone(ready)
+            self.assertTrue(callable(ready))
 
-        self.assertEqual(set(root.iterdir()), {newest, recent, manual, linked, unknown})
+        self.assertEqual(set(root.iterdir()), {newest, recent, oldest, manual, linked, unknown})
         self.assertTrue(linked.is_symlink())
         self.assertTrue((unknown / 'storage' / 'notes.txt').is_file())
         self.assertEqual((manual / 'storage' / 'volume.tar').read_bytes(), b'run data')
@@ -180,12 +197,37 @@ class ImageStartupTests(unittest.TestCase):
         (malformed / 'storage' / 'manifest.json').write_text('{}', encoding='utf-8')
         truncated = self._snapshot('auto.dddddddd', 4)
         (truncated / 'storage' / 'volume.tar').write_bytes(b'')
+        corrupt_payload = self._snapshot('auto.eeeeeeee', 5, format=2)
+        archive = corrupt_payload / 'storage' / 'volume.tar'
+        contents = archive.read_bytes()
+        archive.write_bytes(bytes([contents[0] ^ 1]) + contents[1:])
         self.config_status.return_value = False
 
         with image_startup.startup_storage(self.document, self.store, self.volume):
             pass
 
-        self.assertEqual(set(recent.parent.iterdir()), {recent, previous, malformed, truncated})
+        self.assertEqual(set(recent.parent.iterdir()), {recent, previous, malformed, truncated, corrupt_payload})
+
+    def test_rotation_does_not_read_or_prune_legacy_full_volume_payloads_before_readiness(self):
+        old = self._snapshot('auto.aaaaaaaa', 1)
+        latest = self._snapshot('auto.bbbbbbbb', 2)
+
+        with patch('storage_backup._checksum', side_effect=AssertionError('read legacy payload')):
+            image_startup.rotate_auto_backups(old.parent, keep=1, verify_legacy=False)
+
+        self.assertTrue(old.is_dir())
+        self.assertTrue(latest.is_dir())
+
+    def test_post_ready_rotation_removes_corrupt_legacy_without_pruning_older_good_backup(self):
+        old = self._snapshot('auto.aaaaaaaa', 1)
+        corrupt = self._snapshot('auto.bbbbbbbb', 2)
+        archive = corrupt / 'storage' / 'volume.tar'
+        archive.write_bytes(b'bad data')
+
+        image_startup.rotate_auto_backups(old.parent, keep=1, verify_legacy=True)
+
+        self.assertTrue(old.is_dir())
+        self.assertFalse(corrupt.exists())
 
     def test_runstore_cannot_be_in_the_reserved_backup_directory(self):
         snapshot = self._snapshot('auto.aaaaaaaa', 1)
@@ -195,28 +237,45 @@ class ImageStartupTests(unittest.TestCase):
                 self.fail('accepted a RunStore excluded from the backup')
         self.assertTrue((snapshot / 'storage' / 'volume.tar').is_file())
 
-    def test_migration_frees_an_old_backup_slot_before_archiving(self):
+    def test_migration_keeps_legacy_backups_until_runtime_is_ready(self):
         oldest = self._snapshot('auto.zzzzzzzz', 1)
         recent = self._snapshot('auto.aaaaaaaa', 2)
 
-        def write_backup(database, volume, directory, *, volume_name):
-            self.assertFalse(oldest.exists())
+        def write_backup(database, volume, directory, *, volume_name, run_db):
+            self.assertEqual(run_db, self.volume / 'runs.sqlite')
+            self.assertTrue(oldest.is_dir())
             self.assertTrue(recent.is_dir())
             self._snapshot(directory.name, 3)
 
-        with patch('image_startup.backup_storage', side_effect=write_backup), \
+        with patch('image_startup._schedule_auto_backup_rotation') as schedule, \
+             patch('image_startup.backup_storage', side_effect=write_backup), \
              patch('image_startup.upgrade_storage', return_value=('new', 1)):
             with image_startup.startup_storage(self.document, self.store, self.volume) as ready:
                 marker = image_startup.pending_marker(self.volume)
                 new = marker.parent / marker.readlink()
                 ready()
 
-        self.assertEqual(set(recent.parent.iterdir()), {recent, new})
+        self.assertEqual(set(recent.parent.iterdir()), {oldest, recent, new})
+        schedule.assert_called_once_with(recent.parent)
+
+    def test_current_schema_defers_legacy_snapshot_rotation_until_ready(self):
+        first = self._snapshot('auto.aaaaaaaa', 1)
+        second = self._snapshot('auto.bbbbbbbb', 2)
+        third = self._snapshot('auto.cccccccc', 3)
+        self.config_status.return_value = False
+
+        with patch('image_startup._schedule_auto_backup_rotation') as schedule:
+            with image_startup.startup_storage(self.document, self.store, self.volume) as ready:
+                self.assertTrue(callable(ready))
+                self.assertEqual(set(first.parent.iterdir()), {first, second, third})
+                ready()
+
+        schedule.assert_called_once_with(first.parent)
 
     def test_volume_lock_excludes_a_second_runtime_until_first_exits(self):
         self.config_status.return_value = False
         with image_startup.startup_storage(self.document, self.store, self.volume) as ready:
-            self.assertIsNone(ready)
+            self.assertTrue(callable(ready))
             with self.assertRaisesRegex(RuntimeError, 'volume_in_use'):
                 with image_startup.startup_storage(self.document, self.store, self.volume):
                     self.fail('two Runtime processes acquired the same volume')
@@ -245,7 +304,8 @@ class ImageStartupTests(unittest.TestCase):
                 with image_startup.startup_storage(self.document, self.store, self.volume):
                     self.assertTrue(image_startup.pending_marker(self.volume).is_symlink())
                     raise SystemExit('bind failed')
-            restore.assert_called_once_with(*backup.call_args.args, **backup.call_args.kwargs)
+            restore.assert_called_once_with(*backup.call_args.args, volume_name=image_startup.VOLUME_NAME,
+                                            run_db=self.volume / 'runs.sqlite')
             self.assertFalse(os.path.lexists(image_startup.pending_marker(self.volume)))
             with self.assertRaisesRegex(RuntimeError, 'rolled_back'):
                 with image_startup.startup_storage(self.document, self.store, self.volume):

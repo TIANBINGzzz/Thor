@@ -55,10 +55,10 @@ Flow 模板的 Codeup 服务连接、代码源、分支及主机组 ID 由实际
    ```
 
 3. 在单副本维护窗口停止新 Run 和配置写入，等待在途 Run 完成。镜像 `--check` 只读核对已挂载的存储。只挂 YAML 的预检容器校验配置库，SQLite 留给挂卷的正式容器检查。已知且可升级的旧版本可通过预检；未知版本或配置库不可读会阻止发布。
-4. 直接启动镜像时，入口独占 `/app/.scribe-runs`。发现待升级步骤时，把配置表和运行卷成对备份至卷内 `.migration-backups/auto.*`，再迁移并启动服务。备份排除该备份目录。镜像启动时保留最近两份完整的自动备份，升级前先腾出一份的位置，仍需预留完整归档的空间。该目录专用于自动备份，手动备份和运行数据使用各自的目录。卷内文件须允许运行账号按原所有权恢复。应用启动期间的异常由镜像恢复快照，并阻止同一容器重试迁移。
+4. 直接启动镜像时，入口独占 `/app/.scribe-runs`。发现待升级步骤时，把配置表、RunStore 和观测 SQLite（含已有 WAL、SHM 和回滚日志）成对备份至卷内 `.migration-backups/auto.*`，再迁移并启动服务。自动快照跳过工作区和成果文件，备份空间随数据库大小增长。镜像保留最近两份自动备份；新版数据库快照在启动轮换时校验并腾出名额，旧版整卷摘要及淘汰在 HTTP 就绪后后台处理，避免启动时重读大归档。运行账号须能按原所有权恢复数据库文件。应用启动期间的异常由镜像恢复快照，并阻止同一容器重试迁移。
 5. 发布机健康等待需覆盖备份、升级和启动。强制终止可能打断迁移或恢复，部署器仅回退镜像可能无法启动。发现 `.migration-backups/pending` 时保留现场，停写后用同一迁移镜像挂原卷和私有 YAML，执行镜像命令 `restore /app/.scribe-runs/.migration-backups/pending --volume-name ccsdk-runtime-data`，恢复成功后启动匹配的镜像。HTTP 端口绑定并开始服务后，恢复快照会覆盖其后的写入。
 
-Compose 发布由 `deploy.sh` 在停服后调用同一套维护命令。自动备份保存在 `CCSDK_CONFIG_DIRECTORY/migration-backups/`，可用 `CCSDK_MIGRATION_BACKUP_ROOT` 指定其他持久目录。可显式执行 `sh deploy/deploy.sh upgrade "$backup_dir"` 或 `backup "$backup_dir"`。失败后按输出执行 `sh deploy/deploy.sh restore "$backup_dir"`，它同时恢复原数据和镜像。保留原私有 YAML、CA 和根密钥，必要时用 `CCSDK_ROLLBACK_APPLICATION_FILE` 指定原 YAML。
+Compose 发布由 `deploy.sh` 在停服后调用维护命令，备份并恢复自有配置表和完整数据卷。备份保存在 `CCSDK_CONFIG_DIRECTORY/migration-backups/`，可用 `CCSDK_MIGRATION_BACKUP_ROOT` 指定其他持久目录。可显式执行 `sh deploy/deploy.sh upgrade "$backup_dir"` 或 `backup "$backup_dir"`。失败后按输出执行 `sh deploy/deploy.sh restore "$backup_dir"`，它同时恢复原数据和镜像。保留原私有 YAML、CA 和根密钥，必要时用 `CCSDK_ROLLBACK_APPLICATION_FILE` 指定原 YAML。
 
 本机非容器升级可在仓库根目录执行 `python deploy/entrypoint.py upgrade`；空库首次初始化通过标准输入传上述 JSON。`CCSDK_INITIAL_CONFIG_FILE` 供 Compose 部署使用，相对路径以 `deploy` 为基准。
 
@@ -133,13 +133,15 @@ MySQL `settings/runtime` 的 `value.observability.enabled` 控制采集，重启
 
 ## 推送前的文档检查
 
-- 每次远程推送前，先在当前会话告知版本编号、产品版本和更新内容，使用以下三行格式且版本号保持一致。用户明确要求“直接推送”时，告知后继续执行，不额外等待确认；否则先等用户确认发布说明。
+- 普通功能或修复通过检查后，默认提交源码并发布 Codeup `dev` 开发快照；用户明确排除远程发布时除外。提交后，在当前会话展示版本编号、产品版本和更新内容，使用以下三行格式且版本号保持一致。按当前 dev 发布信息和[实现流水线 Skill](../.agents/skills/ccsdk-implementation-pipeline/SKILL.md)选定版本，向 `scripts/publish-codeup.py` 显式传入版本及更新说明；发布检查通过后直接推送，不再等待重复确认。
 
   ```text
   版本编号:[vX.Y.Z]
   产品版本:[vX.Y.Z]
   更新内容：<本次更新摘要>
   ```
+
+- main Flow 部署是独立路径，仅在用户明确要求时采用；由用户自行触发，或按用户明确要求执行。推送 Codeup `dev` 快照不触发也不替代 main Flow 部署。
 
 - 每次推送按[共享规则](../scripts/doc-review-rules.json)读取源仓库、触发路径和目标文档。始终验证提交中的[手册](../doc/user-manual.md)链接、1920×1080 JPG 及 [API 页](../doc/python-api.html#change-rules)链接和 JSON；命中路径表示需要复核，不等于界面或接口一定变化。
 - 命中时在触发提交或后续提交更新目标文档；若只是内部变化，在提交正文末尾另起一段写 `Docs-Manual: 具体原因` 或 `Docs-API: 具体原因`。两份都命中就分别说明。跨仓更新用 `Docs-Manual: updated <完整文档提交 SHA>`（API 同理），先把文档提交推到共享源码仓供 CI 检出。首次推送或无共同发布基线时，在候选提交末尾明确核对两份。

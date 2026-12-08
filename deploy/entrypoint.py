@@ -11,7 +11,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'python'))
 
 
 def maintain(args):
-    from image_startup import VOLUME, lock_volume, require_recovered, restore_startup_backup, upgrade_storage
+    from image_startup import VOLUME, _run_database, lock_volume, require_recovered, restore_startup_backup, upgrade_storage
     from runtime.application_config import IN_RUNTIME_IMAGE, load_application
     from runtime.config_store import configure_store
     from storage_backup import BACKUP_ROOT, backup_storage, restore_storage
@@ -22,9 +22,11 @@ def maintain(args):
     if IN_RUNTIME_IMAGE or args.action != 'upgrade':
         if volume not in Path(document['server']['run-db']).resolve().parents:
             raise ValueError('configured_run_database_outside_volume')
+    run_db = _run_database(document, volume) if IN_RUNTIME_IMAGE else Path(document['server']['run-db']).resolve()
     with lock_volume(volume) if IN_RUNTIME_IMAGE else nullcontext():
         if args.action == 'restore' and Path(args.directory).parent == volume / BACKUP_ROOT:
-            restore_startup_backup(database, volume, Path(args.directory), volume_name=args.volume_name)
+            restore_startup_backup(database, volume, Path(args.directory), volume_name=args.volume_name,
+                                   run_db=run_db)
             return
         if IN_RUNTIME_IMAGE:
             require_recovered(volume)
@@ -40,7 +42,10 @@ def maintain(args):
             print(f'MySQL {revision}, SQLite {version}')
         else:
             operation = backup_storage if args.action == 'backup' else restore_storage
-            operation(database, volume, Path(args.directory), volume_name=args.volume_name)
+            if args.action == 'restore':
+                operation(database, volume, Path(args.directory), volume_name=args.volume_name, run_db=run_db)
+            else:
+                operation(database, volume, Path(args.directory), volume_name=args.volume_name)
 
 
 def serve(ready=None):

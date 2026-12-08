@@ -1,9 +1,11 @@
 """在临时卷上执行真实 GNU tar；模拟共享配置库的命令行客户端。"""
 import json
+import asyncio
 from pathlib import Path
 import re
 import shutil
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -191,6 +193,184 @@ class StorageBackupTests(unittest.TestCase):
         self.assertEqual((older_backup / 'keep').read_bytes(), b'older paired backup')
         self.assertEqual((backup_root / 'pending').readlink(), Path(backup.name))
         self.assertEqual(archive.stat().st_ino, inode)
+
+    def test_image_startup_restores_databases_without_archiving_workspaces(self):
+        import image_startup
+
+        data = self.volume / 'custom path'
+        data.mkdir()
+        run_db = data / 'runs.sqlite3'
+        observation_db = data / 'observation.sqlite'
+        sidecar = data / 'runs.sqlite3-wal'
+        run_db.write_bytes(b'run data before')
+        observation_db.write_bytes(b'observation data before')
+        sidecar.write_bytes(b'committed WAL')
+        workspace = self.volume / 'workspaces'
+        workspace.mkdir()
+        output = workspace / 'existing.docx'
+        output.write_bytes(b'document before')
+        self.rows['runtime_setting'] = ['before']
+        document = {'config-database': self.config, 'server': {'run-db': str(run_db)}}
+
+        def fail_startup(*args):
+            self.rows['runtime_setting'] = ['after']
+            run_db.write_bytes(b'run data after')
+            observation_db.write_bytes(b'observation data after')
+            sidecar.unlink()
+            (data / 'observation.sqlite-journal').write_bytes(b'new journal')
+            output.write_bytes(b'document during startup')
+            raise RuntimeError('startup failure')
+
+        with socket.socket(socket.AF_UNIX) as listener, \
+             patch.object(image_startup, '_mounts', return_value=self.mounts), \
+             patch.object(image_startup, 'FAILED_START', self.volume.parent / 'failed'), \
+             patch.object(image_startup, 'config_upgrade_required', return_value=True), \
+             patch.object(image_startup, 'run_upgrade_required', return_value=True), \
+             patch.object(image_startup, 'upgrade_storage', side_effect=fail_startup):
+            # GNU tar 对整个卷归档会报告这个 socket，数据库快照无需访问工作目录。
+            listener.bind(str(workspace / 'socket'))
+            with self.assertRaisesRegex(RuntimeError, 'startup failure'):
+                with image_startup.startup_storage(document, object(), self.volume):
+                    self.fail('started after a failed upgrade')
+
+        marker = image_startup.pending_marker(self.volume)
+        self.assertFalse(marker.is_symlink())
+        self.assertEqual(self.rows['runtime_setting'], ['before'])
+        self.assertEqual(run_db.read_bytes(), b'run data before')
+        self.assertEqual(observation_db.read_bytes(), b'observation data before')
+        self.assertEqual(sidecar.read_bytes(), b'committed WAL')
+        self.assertFalse((data / 'observation.sqlite-journal').exists())
+        self.assertEqual(output.read_bytes(), b'document during startup')
+        self.assertTrue((workspace / 'socket').is_socket())
+        archive, = marker.parent.glob('auto.*/storage/volume.tar')
+        listed = self.real_run(['tar', '--list', '--file', str(archive)],
+                               check=True, capture_output=True, text=True).stdout.splitlines()
+        self.assertEqual(set(listed), {'custom path/runs.sqlite3', 'custom path/observation.sqlite',
+                                       'custom path/runs.sqlite3-wal'})
+
+    def test_database_snapshot_removes_files_created_after_an_empty_baseline(self):
+        data = self.volume / 'nested'
+        run_db = data / 'runs.sqlite3'
+        self.storage.backup_storage(self.config, self.volume, self.backup, volume_name='fixture', run_db=run_db)
+
+        data.mkdir()
+        run_db.touch()
+        (data / 'observation.sqlite').touch()
+        (data / 'runs.sqlite3-shm').touch()
+        unrelated = data / 'artifact.docx'
+        unrelated.touch()
+        self.restore()
+
+        self.assertEqual(list(data.iterdir()), [unrelated])
+
+    def test_database_snapshot_validates_live_paths_before_restoring_mysql(self):
+        run_db = self.volume / 'runs.sqlite3'
+        run_db.write_bytes(b'original data')
+        self.rows['runtime_setting'] = ['before']
+        self.storage.backup_storage(self.config, self.volume, self.backup, volume_name='fixture', run_db=run_db)
+        self.rows['runtime_setting'] = ['after']
+        foreign = self.volume.parent / 'foreign'
+        foreign.write_bytes(b'unrelated data')
+        (self.volume / 'runs.sqlite3-wal').symlink_to(foreign)
+
+        with self.assertRaisesRegex(ValueError, 'storage_sqlite_path_invalid'):
+            self.restore()
+
+        self.assertEqual(self.rows['runtime_setting'], ['after'])
+        self.assertTrue((self.volume / 'runs.sqlite3-wal').is_symlink())
+        self.assertEqual(foreign.read_bytes(), b'unrelated data')
+
+    def test_scoped_restore_rejects_a_changed_configured_runstore_before_mysql(self):
+        run_db = self.volume / 'runs.sqlite3'
+        run_db.write_bytes(b'original data')
+        self.storage.backup_storage(self.config, self.volume, self.backup, volume_name='fixture', run_db=run_db)
+        self.rows['runtime_setting'] = ['after']
+
+        with self.assertRaisesRegex(ValueError, 'storage_backup_run_database_mismatch'):
+            self.storage.restore_storage(self.config, self.volume, self.backup, volume_name='fixture',
+                                         run_db=self.volume / 'renamed.sqlite3')
+
+        self.assertEqual(self.rows['runtime_setting'], ['after'])
+        self.assertEqual(run_db.read_bytes(), b'original data')
+
+    def test_scoped_restore_syncs_recovered_files_and_directories_before_returning(self):
+        run_db = self.volume / 'nested' / 'runs.sqlite3'
+        run_db.parent.mkdir()
+        run_db.write_bytes(b'original data')
+        self.storage.backup_storage(self.config, self.volume, self.backup, volume_name='fixture', run_db=run_db)
+        run_db.write_bytes(b'changed data')
+        synced = []
+
+        with patch.object(self.storage, '_sync', side_effect=lambda path: synced.append(Path(path))):
+            self.restore()
+
+        self.assertEqual(run_db.read_bytes(), b'original data')
+        self.assertIn(run_db, synced)
+        self.assertIn(run_db.parent, synced)
+        self.assertIn(self.volume, synced)
+
+    def test_startup_rollback_closes_open_wal_connections_before_restoring_snapshot(self):
+        import image_startup
+        from runtime.observability import Observer
+        from runtime.startup_handles import register_database_handle
+
+        data = self.volume / 'nested'
+        data.mkdir()
+        run_db = data / 'runs.sqlite3'
+        run_connection = sqlite3.connect(run_db, check_same_thread=False)
+        run_connection.execute('PRAGMA journal_mode=WAL')
+        run_connection.execute('CREATE TABLE state (value TEXT)')
+        run_connection.execute("INSERT INTO state VALUES ('before')")
+        run_connection.commit()
+        observer = Observer(data / 'observation.sqlite', enabled=True)
+        observer.store.append({'value': 'before'})
+        self.assertTrue(Path(str(run_db) + '-wal').exists())
+        self.assertTrue(Path(str(data / 'observation.sqlite') + '-wal').exists())
+        self.rows['runtime_setting'] = ['before']
+
+        class RunHandle:
+            def __init__(self, connection):
+                self.connection = connection
+
+            def close(self):
+                if self.connection is not None:
+                    self.connection.close()
+                    self.connection = None
+
+        run_handle = RunHandle(run_connection)
+        document = {'config-database': self.config, 'server': {'run-db': str(run_db)}}
+
+        async def register_asgi_handles():
+            register_database_handle(observer)
+            register_database_handle(run_handle)
+
+        def fail_after_writes(*_):
+            self.rows['runtime_setting'] = ['after']
+            run_connection.execute("INSERT INTO state VALUES ('after')")
+            run_connection.commit()
+            observer.store.append({'value': 'after'})
+            # 模拟 Uvicorn 从 asyncio 任务导入 ASGI 模块，随后模块导入异常并从 sys.modules 移除。
+            asyncio.run(register_asgi_handles())
+            raise RuntimeError('fixture startup failure')
+
+        with patch.object(image_startup, '_mounts', return_value=self.mounts), \
+             patch.object(image_startup, 'FAILED_START', self.volume.parent / 'failed-start'), \
+             patch.object(image_startup, 'config_upgrade_required', return_value=True), \
+             patch.object(image_startup, 'run_upgrade_required', return_value=True), \
+             patch.object(image_startup, 'upgrade_storage', side_effect=fail_after_writes), \
+             patch.dict(sys.modules, {'server': None}):
+            with self.assertRaisesRegex(RuntimeError, 'fixture startup failure'):
+                with image_startup.startup_storage(document, object(), self.volume):
+                    self.fail('started after fixture failure')
+
+        self.assertIsNone(run_handle.connection)
+        self.assertIsNone(observer.thread)
+        self.assertFalse(image_startup.pending_marker(self.volume).is_symlink())
+        self.assertEqual(self.rows['runtime_setting'], ['before'])
+        with sqlite3.connect(run_db) as restored:
+            self.assertEqual(restored.execute('SELECT value FROM state').fetchall(), [('before',)])
+        with sqlite3.connect(data / 'observation.sqlite') as restored:
+            self.assertEqual(restored.execute('SELECT count(*) FROM records').fetchone(), (1,))
 
     def test_internal_backup_stops_if_ownership_cannot_be_restored_by_the_runtime(self):
         backup = self.volume / '.migration-backups' / 'auto.fixture'

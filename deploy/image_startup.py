@@ -4,12 +4,14 @@ import os
 from pathlib import Path
 import sys
 import tempfile
+import threading
 
 from runtime.application_config import install_application
 from runtime.config_schema import config_upgrade_required, upgrade_config_database
 from runtime.deployment_config import initialize_deployment
 from runtime.initial_config import initialize_configuration
 from runtime.run_schema import run_upgrade_required, upgrade_run_database
+from runtime.startup_handles import track_startup_database_handles
 from storage_backup import BACKUP_ROOT, _mounts, _sync, backup_storage, restore_storage, rotate_auto_backups
 
 
@@ -49,6 +51,20 @@ def _run_database(document, volume):
     return target
 
 
+def _schedule_auto_backup_rotation(root):
+    """HTTP 就绪后再校验和淘汰旧整卷快照，避免启动期读取大归档。"""
+    def rotate():
+        try:
+            rotate_auto_backups(root, keep=AUTO_BACKUP_KEEP, verify_legacy=True)
+        except Exception as error:
+            print(f'storage_backup_rotation_failed: {type(error).__name__}', file=sys.stderr, flush=True)
+
+    try:
+        threading.Thread(target=rotate, daemon=True, name='storage-backup-rotation').start()
+    except Exception as error:
+        print(f'storage_backup_rotation_schedule_failed: {type(error).__name__}', file=sys.stderr, flush=True)
+
+
 def preflight(document, store, volume):
     config_pending = config_upgrade_required(store, allow_empty=False)
     if not config_pending:
@@ -85,7 +101,7 @@ def lock_volume(volume):
         os.close(descriptor)
 
 
-def restore_startup_backup(database, volume, backup, *, volume_name):
+def restore_startup_backup(database, volume, backup, *, volume_name, run_db=None):
     marker = pending_marker(volume)
     if os.path.lexists(marker) or backup == marker:
         if not marker.is_symlink():
@@ -97,7 +113,7 @@ def restore_startup_backup(database, volume, backup, *, volume_name):
         if backup != marker and backup != pending:
             raise RuntimeError('storage_migration_backup_mismatch')
         backup = pending
-    restore_storage(database, volume, backup, volume_name=volume_name)
+    restore_storage(database, volume, backup, volume_name=volume_name, run_db=run_db)
     if marker.is_symlink():
         marker.unlink()
         _sync(marker.parent)
@@ -117,18 +133,29 @@ def startup_storage(document, store, volume):
         marker = pending_marker(volume)
         keep = AUTO_BACKUP_KEEP - 1 if needs_upgrade else AUTO_BACKUP_KEEP
         try:
-            rotate_auto_backups(marker.parent, keep=keep)
+            rotate_auto_backups(marker.parent, keep=keep, verify_legacy=False)
         except OSError as error:
             print(f'storage_backup_rotation_failed: {error.strerror}', file=sys.stderr, flush=True)
+        serving = False
+
+        def ready():
+            nonlocal serving
+            serving = True
+            if os.path.lexists(marker):
+                marker.unlink()
+                _sync(marker.parent)
+            _schedule_auto_backup_rotation(marker.parent)
+
         if not needs_upgrade:
-            yield None
+            yield ready
             return
 
         marker.parent.mkdir(mode=0o700, exist_ok=True)
         backup = Path(tempfile.mkdtemp(prefix='auto.', dir=marker.parent))
         database = document['config-database']
+        print('Backing up MySQL configuration and SQLite before storage migration.', flush=True)
         try:
-            backup_storage(database, volume, backup, volume_name=VOLUME_NAME)
+            backup_storage(database, volume, backup, volume_name=VOLUME_NAME, run_db=run_db)
         except Exception:
             if not any(backup.iterdir()):
                 backup.rmdir()
@@ -137,26 +164,21 @@ def startup_storage(document, store, volume):
         _sync(marker.parent)
         _sync(volume)
         print(f'Paired storage backup ready: {backup}', flush=True)
-        serving = False
-
-        def ready():
-            nonlocal serving
-            serving = True
-            marker.unlink()
-            _sync(marker.parent)
-
-        try:
-            revision, version = upgrade_storage(document, store)
-            print(f'Storage migrated: MySQL {revision}, SQLite {version}', flush=True)
-            yield ready
-            if not serving:
-                raise RuntimeError('runtime_startup_failed')
-        except BaseException:
-            if not serving:
-                try:
-                    restore_startup_backup(database, volume, backup, volume_name=VOLUME_NAME)
-                except Exception:
-                    raise RuntimeError(f'storage_migration_restore_failed: paired backup at {backup}') from None
-                FAILED_START.touch(mode=0o600)
-                print('Startup failed before serving. Paired storage backup restored.', flush=True)
-            raise
+        with track_startup_database_handles() as handles:
+            try:
+                revision, version = upgrade_storage(document, store)
+                print(f'Storage migrated: MySQL {revision}, SQLite {version}', flush=True)
+                yield ready
+                if not serving:
+                    raise RuntimeError('runtime_startup_failed')
+            except BaseException:
+                if not serving:
+                    try:
+                        # ASGI 导入失败也须关闭已登记的 SQLite，避免旧连接删掉恢复后的 WAL。
+                        handles.close()
+                        restore_startup_backup(database, volume, backup, volume_name=VOLUME_NAME, run_db=run_db)
+                    except Exception:
+                        raise RuntimeError(f'storage_migration_restore_failed: paired backup at {backup}') from None
+                    FAILED_START.touch(mode=0o600)
+                    print('Startup failed before serving. Paired storage backup restored.', flush=True)
+                raise

@@ -47,6 +47,7 @@ from runtime import telemetry
 from runtime.observability import create_observer, trace_id
 from runtime.deployment_config import deployment_section, configuration_scope
 from runtime.application_config import application_settings
+from runtime.startup_handles import register_database_handle
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -56,7 +57,7 @@ RUN_TIMINGS: dict[str, telemetry.Timing] = {}
 RUN_EXECUTION_ENTRIES: dict[str, dict[str, Any]] = {}
 
 
-OBSERVATION = create_observer(application_settings()['server']['run-db'])
+OBSERVATION = register_database_handle(create_observer(application_settings()['server']['run-db']))
 HOST = application_settings()['server']['host']
 PORT = application_settings()['server']['port']
 MAX_PROMPT_BYTES = RUNTIME_SETTINGS.limits.prompt_bytes
@@ -69,7 +70,7 @@ RUNTIME_JWT_AUDIENCE = SECURITY.get('runtimeJwtAudience', 'ccsdk-runtime')
 # control-plane identity.  Deployments may override it, but an omitted issuer
 # must not silently disable this binding check.
 RUNTIME_JWT_ISSUER = SECURITY.get('runtimeJwtIssuer', 'string-ai-center-service')
-RUN_STORE = RunStore(application_settings()['server']['run-db'])
+RUN_STORE = register_database_handle(RunStore(application_settings()['server']['run-db']))
 internal_tasks: dict[str, asyncio.Task[Any]] = {}
 internal_cancellations: dict[str, asyncio.Task[Any]] = {}
 internal_steering_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}

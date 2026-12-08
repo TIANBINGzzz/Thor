@@ -196,11 +196,15 @@ class Observer:
 
     def close(self):
         if self.thread:
-            self.queue.put(None)
+            try:
+                self.queue.put(None, timeout=5)
+            except queue.Full:
+                raise RuntimeError('observation_writer_queue_did_not_drain') from None
             self.thread.join(timeout=5)
-            if not self.thread.is_alive():
-                self.thread=None
-                self.store.close()
+            if self.thread.is_alive():
+                raise RuntimeError('observation_writer_did_not_stop')
+            self.thread=None
+            self.store.close()
 
 
 def observation_database_path(run_db):
